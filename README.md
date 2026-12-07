@@ -12,6 +12,8 @@
 
 ![Перекрёсток](docs/junction.png)
 
+![Лес у дороги](docs/forest.png)
+
 ## Запуск
 
 Нужен Rust (stable, 1.97+). На Windows также нужны Visual Studio Build Tools (MSVC).
@@ -52,6 +54,9 @@ cargo run --release
   - море до горизонта. Список текстур и авторов: `assets/textures/CREDITS.md`.
 - **Растительность из Blender**: ели, сосны, дубы, берёзы, кусты, валуны. Около 2,6 тыс. штук:
   ели растут выше по склонам, валуны на крутых склонах и в горах, кусты по краям леса.
+  Кроны собраны из карточек с настоящими веточками и листьями (фото-атласы Poly Haven),
+  стволы и камни с фототекстурами коры и скал. Листва просвечивает на солнце, а мипы карточек
+  сохраняют плотность кроны, чтобы дальние деревья не «лысели».
 - **Камера** в стиле RTS: сдвиг, поворот, наклон, зум с плавным догоном; не уходит под землю.
 - **Дороги**:
   - прокладка прямыми участками, цепочкой; привязка к узлам и к середине существующих дорог;
@@ -113,7 +118,8 @@ $blender = "D:\SteamLibrary\steamapps\common\Blender\blender.exe"
 & $blender -b --factory-startup -P tools/blender/terrain_generate.py
 # выгрузка в игру: assets/terrain/height.bin, water.bin, springs.txt (+ превью docs/terrain_blender.png)
 & $blender -b art/terrain.blend -P tools/blender/terrain_export.py
-# деревья и камни -> art/trees.blend, assets/models/trees.glb (+ превью docs/trees_blender.png)
+# деревья и камни -> art/trees.blend, assets/models/trees.glb, карточки крон
+# assets/textures/trees/cards/*.png (+ превью docs/trees_blender.png)
 & $blender -b --factory-startup -P tools/blender/trees_generate.py
 ```
 

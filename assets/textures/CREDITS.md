@@ -14,3 +14,15 @@
 | `asphalt_02` | дороги, тротуары, разметка | Rob Tuytel | https://polyhaven.com/a/asphalt_02 |
 
 В каждой папке: `diff.jpg` (цвет), `nor_gl.jpg` (нормали, OpenGL), `arm.jpg` (AO / шероховатость / металл), 2K.
+
+## Деревья
+
+Текстуры коры и атласы веток/листьев из моделей Poly Haven (тоже CC0). Сами модели не используются:
+`tools/blender/trees_generate.py` вырезает из атласов отдельные веточки и листья, собирает из них
+карточки `trees/cards/*.png` и строит свои деревья.
+
+| Папка | Где в игре | Авторы | Страница |
+|---|---|---|---|
+| `trees/fir_tree_01` | ель: хвоя, кора | Rob Tuytel, Rico Cilliers | https://polyhaven.com/a/fir_tree_01 |
+| `trees/pine_tree_01` | сосна: хвоя, кора | Rob Tuytel, Rico Cilliers | https://polyhaven.com/a/pine_tree_01 |
+| `trees/tree_small_02` | дуб, берёза, кусты: листья, кора | Rico Cilliers | https://polyhaven.com/a/tree_small_02 |

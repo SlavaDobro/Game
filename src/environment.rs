@@ -9,6 +9,7 @@ use noise::{NoiseFn, Perlin};
 
 use crate::roads::{FLATTEN_OUTER, RoadNetwork, TerrainEdited, closest_on_segment};
 use crate::terrain::{HALF, Heightmap, hash2, smoothstep};
+use crate::terrain_material::{card_texture, texture};
 
 pub struct EnvironmentPlugin;
 
@@ -62,6 +63,114 @@ fn load_vegetation(mut commands: Commands, asset_server: Res<AssetServer>) {
     });
 }
 
+/// One plant: its meshes (bark and leaves, or a single rock) with their materials.
+type Model = Vec<(Handle<Mesh>, Handle<StandardMaterial>)>;
+
+/// Bark, foliage and rock materials from the CC0 Poly Haven textures (see textures/CREDITS.md).
+struct VegetationMaterials {
+    spruce_bark: Handle<StandardMaterial>,
+    spruce_leaves: Handle<StandardMaterial>,
+    pine_bark: Handle<StandardMaterial>,
+    pine_leaves: Handle<StandardMaterial>,
+    oak_bark: Handle<StandardMaterial>,
+    oak_leaves: Handle<StandardMaterial>,
+    birch_bark: Handle<StandardMaterial>,
+    birch_leaves: Handle<StandardMaterial>,
+    rock: Handle<StandardMaterial>,
+}
+
+/// Alpha cutoff of the foliage cards; their mips are built for the same value.
+const LEAF_CUTOFF: f32 = 0.5;
+
+impl VegetationMaterials {
+    fn load(images: &mut Assets<Image>, materials: &mut Assets<StandardMaterial>) -> Self {
+        let started = std::time::Instant::now();
+        // Bark and rock: albedo, normal and AO/roughness/metal maps ("folder:prefix").
+        let pbr_sets = [
+            "trees/fir_tree_01:bark",
+            "trees/pine_tree_01:bark",
+            "trees/tree_small_02:branch",
+            "aerial_rocks_02:",
+        ];
+        let card_names = ["spruce", "pine", "broadleaf"];
+        let (pbr, card_images) = std::thread::scope(|s| {
+            let pbr: Vec<_> = pbr_sets
+                .iter()
+                .map(|entry| {
+                    s.spawn(move || {
+                        let (set, part) = entry.split_once(':').unwrap();
+                        let map = |m: &str| if part.is_empty() { m.to_string() } else { format!("{part}_{m}") };
+                        [
+                            texture(set, &map("diff"), 1024, true),
+                            texture(set, &map("nor_gl"), 512, false),
+                            texture(set, &map("arm"), 512, false),
+                        ]
+                    })
+                })
+                .collect();
+            let cards: Vec<_> = card_names.iter().map(|c| s.spawn(move || card_texture(c, LEAF_CUTOFF))).collect();
+            (
+                pbr.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>(),
+                cards.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>(),
+            )
+        });
+        let pbr: Vec<[Handle<Image>; 3]> = pbr.into_iter().map(|maps| maps.map(|i| images.add(i))).collect();
+        let cards: Vec<Handle<Image>> = card_images.into_iter().map(|i| images.add(i)).collect();
+
+        let mut surface = |maps: &[Handle<Image>; 3], tint: Color| {
+            materials.add(StandardMaterial {
+                base_color: tint,
+                base_color_texture: Some(maps[0].clone()),
+                normal_map_texture: Some(maps[1].clone()),
+                metallic_roughness_texture: Some(maps[2].clone()),
+                occlusion_texture: Some(maps[2].clone()),
+                perceptual_roughness: 1.0,
+                metallic: 1.0,
+                ..default()
+            })
+        };
+        let spruce_bark = surface(&pbr[0], Color::WHITE);
+        let pine_bark = surface(&pbr[1], Color::WHITE);
+        let oak_bark = surface(&pbr[2], Color::WHITE);
+        // No birch bark in the library: lighten the broadleaf bark towards birch white.
+        let birch_bark = surface(&pbr[2], Color::linear_rgb(2.6, 2.6, 2.5));
+        let rock = surface(&pbr[3], Color::WHITE);
+
+        // Foliage cards: alpha-tested, drawn from both sides but lit with the normals from
+        // Blender, which point away from the crown (no back-face flipping), so the canopy
+        // shades as one volume; some light passes through the leaves.
+        let mut leaves = |card: &Handle<Image>, tint: Color| {
+            materials.add(StandardMaterial {
+                base_color: tint,
+                base_color_texture: Some(card.clone()),
+                alpha_mode: AlphaMode::Mask(LEAF_CUTOFF),
+                cull_mode: None,
+                double_sided: false,
+                perceptual_roughness: 0.75,
+                reflectance: 0.3,
+                diffuse_transmission: 0.3,
+                ..default()
+            })
+        };
+        let spruce_leaves = leaves(&cards[0], Color::WHITE);
+        let pine_leaves = leaves(&cards[1], Color::WHITE);
+        let oak_leaves = leaves(&cards[2], Color::WHITE);
+        let birch_leaves = leaves(&cards[2], Color::linear_rgb(1.15, 1.25, 0.85));
+        info!("vegetation textures: {} ms", started.elapsed().as_millis());
+        Self {
+            spruce_bark,
+            spruce_leaves,
+            pine_bark,
+            pine_leaves,
+            oak_bark,
+            oak_leaves,
+            birch_bark,
+            birch_leaves,
+            rock,
+        }
+    }
+}
+
 /// Scatters the vegetation once the glTF file has loaded.
 fn spawn_vegetation(
     mut commands: Commands,
@@ -71,6 +180,7 @@ fn spawn_vegetation(
     heightmap: Res<Heightmap>,
     water: Res<crate::water::WaterSim>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     if assets.spawned {
         return;
@@ -83,13 +193,15 @@ fn spawn_vegetation(
         Some(gltf_meshes.get(handle)?.primitives.first()?.mesh.clone())
     };
     let names = [
-        "Spruce_A", "Spruce_B", "Pine_A", "Pine_B", "Oak_A", "Oak_B", "Birch_A", "Bush_A", "Rock_A",
+        "Spruce_A_Bark", "Spruce_A_Leaves", "Spruce_B_Bark", "Spruce_B_Leaves", "Pine_A_Bark",
+        "Pine_A_Leaves", "Pine_B_Bark", "Pine_B_Leaves", "Oak_A_Bark", "Oak_A_Leaves", "Oak_B_Bark",
+        "Oak_B_Leaves", "Birch_A_Bark", "Birch_A_Leaves", "Bush_A_Bark", "Bush_A_Leaves", "Rock_A",
         "Rock_B",
     ];
-    let mut models = Vec::new();
+    let mut found = Vec::new();
     for name in names {
         match mesh(name) {
-            Some(m) => models.push(m),
+            Some(m) => found.push(m),
             None => {
                 error!("trees.glb has no mesh {name}; re-run tools/blender/trees_generate.py");
                 assets.spawned = true;
@@ -97,26 +209,37 @@ fn spawn_vegetation(
             }
         }
     }
-    let [spruce_a, spruce_b, pine_a, pine_b, oak_a, oak_b, birch, bush, rock_a, rock_b] =
-        <[Handle<Mesh>; 10]>::try_from(models).unwrap();
     assets.spawned = true;
+    let m = VegetationMaterials::load(&mut images, &mut materials);
+    let tree = |i: usize, bark: &Handle<StandardMaterial>, leaves: &Handle<StandardMaterial>| -> Model {
+        vec![(found[i].clone(), bark.clone()), (found[i + 1].clone(), leaves.clone())]
+    };
+    let spruce_a = tree(0, &m.spruce_bark, &m.spruce_leaves);
+    let spruce_b = tree(2, &m.spruce_bark, &m.spruce_leaves);
+    let pine_a = tree(4, &m.pine_bark, &m.pine_leaves);
+    let pine_b = tree(6, &m.pine_bark, &m.pine_leaves);
+    let oak_a = tree(8, &m.oak_bark, &m.oak_leaves);
+    let oak_b = tree(10, &m.oak_bark, &m.oak_leaves);
+    let birch = tree(12, &m.birch_bark, &m.birch_leaves);
+    let bush = tree(14, &m.oak_bark, &m.oak_leaves);
+    let rock_a: Model = vec![(found[16].clone(), m.rock.clone())];
+    let rock_b: Model = vec![(found[17].clone(), m.rock.clone())];
 
-    // Colors come from the vertex colors painted in Blender.
-    let material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.9,
-        ..default()
-    });
     let forest = Perlin::new(42);
-    let mut spawn = |mesh: &Handle<Mesh>, p: Vec2, y: f32, yaw: f32, scale: Vec3| {
-        commands.spawn((
-            Tree,
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform::from_xyz(p.x, y, p.y)
-                .with_rotation(Quat::from_rotation_y(yaw))
-                .with_scale(scale),
-        ));
+    let mut spawn = |model: &Model, p: Vec2, y: f32, yaw: f32, scale: Vec3| {
+        commands
+            .spawn((
+                Tree,
+                Transform::from_xyz(p.x, y, p.y)
+                    .with_rotation(Quat::from_rotation_y(yaw))
+                    .with_scale(scale),
+                Visibility::default(),
+            ))
+            .with_children(|parent| {
+                for (mesh, material) in model {
+                    parent.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone())));
+                }
+            });
     };
 
     // Jittered grid scatter, density driven by a forest noise mask.

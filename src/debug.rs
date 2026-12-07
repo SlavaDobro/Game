@@ -139,7 +139,11 @@ fn demo_script(
         285 => shot(&mut commands, "06-river-b"),
         295 => cam.snap_to(ground(&heightmap, -20.0, -300.0), 2.6, 0.6, 220.0),
         330 => shot(&mut commands, "07-spring"),
-        360 => {
+        335 => cam.snap_to(ground(&heightmap, 60.0, 120.0), 0.8, 0.22, 55.0),
+        365 => shot(&mut commands, "08-forest-close"),
+        370 => cam.snap_to(ground(&heightmap, 60.0, 120.0), 0.8, 0.5, 160.0),
+        400 => shot(&mut commands, "09-forest-above"),
+        410 => {
             exit.write(AppExit::Success);
         }
         _ => {}

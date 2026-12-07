@@ -7,7 +7,7 @@ edition = "2024"
 bevy = { version = "0.20.1", features = ["system_font_discovery", "debug"] }
 noise = "0.9"
 # Decoding terrain textures and building their mip chains (same version Bevy uses).
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 # Fast iteration: optimize dependencies, keep own code quick to compile.
 [profile.dev]
