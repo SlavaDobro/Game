@@ -7,7 +7,7 @@ use bevy::{
 };
 use noise::{NoiseFn, Perlin};
 
-use crate::roads::{FLATTEN_OUTER, RoadNetwork, TerrainEdited, closest_on_segment};
+use crate::roads::{FLATTEN_OUTER, RoadNetwork, TerrainEdited};
 use crate::terrain::{HALF, Heightmap, hash2, smoothstep};
 use crate::terrain_material::{card_texture, texture};
 
@@ -336,14 +336,6 @@ fn clear_trees_under_roads(
     if rects.is_empty() {
         return;
     }
-    let segs: Vec<(Vec2, Vec2)> = net
-        .segments
-        .keys()
-        .map(|&id| {
-            let (a, b) = net.segment_ends(id);
-            (a.xz(), b.xz())
-        })
-        .collect();
     for (e, t) in &trees {
         let p = t.translation.xz();
         let inside = rects.iter().any(|r| {
@@ -352,7 +344,8 @@ fn clear_trees_under_roads(
                 && p.y >= r.min.y - FLATTEN_OUTER
                 && p.y <= r.max.y + FLATTEN_OUTER
         });
-        if inside && segs.iter().any(|(a, b)| closest_on_segment(p, *a, *b).1 < FLATTEN_OUTER) {
+        // Trees stay under bridges and above tunnels.
+        if inside && net.near_ground_road(p, FLATTEN_OUTER) {
             commands.entity(e).despawn();
         }
     }

@@ -4,6 +4,7 @@ mod camera;
 mod debug;
 mod economy;
 mod environment;
+mod road_route;
 mod roads;
 mod terrain;
 mod terrain_material;

@@ -105,6 +105,11 @@ impl Heightmap {
         sample(&self.height, p)
     }
 
+    /// Height of the natural ground (before any road earthworks) at world position (x, z).
+    pub fn base_at(&self, p: Vec2) -> f32 {
+        sample(&self.base, p)
+    }
+
     pub fn in_bounds(p: Vec2, margin: f32) -> bool {
         p.x.abs() <= HALF - margin && p.y.abs() <= HALF - margin
     }

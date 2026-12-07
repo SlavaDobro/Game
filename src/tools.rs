@@ -3,9 +3,10 @@
 use bevy::{prelude::*, window::PrimaryWindow};
 
 use crate::economy::Budget;
+use crate::road_route::Span;
 use crate::roads::{
-    COST_PER_METER, RoadAssets, RoadNetwork, RoadPlan, SnapKind, SnapPoint, TerrainEdited,
-    preview_mesh, reshape_terrain,
+    RoadAssets, RoadNetwork, RoadPlan, RouteMode, SnapKind, SnapPoint, TerrainEdited, preview_height,
+    preview_mesh, reshape_terrain, span_tint,
 };
 use crate::terrain::{DirtyChunks, Heightmap};
 use crate::ui::{PointerOverUi, StatusLine};
@@ -64,6 +65,10 @@ pub struct RoadDraft {
     pub plan: Option<RoadPlan>,
     pub snap: Option<SnapPoint>,
     pub hover_segment: Option<crate::roads::SegId>,
+    /// Straight through obstacles (tunnels, bridges) or around them; Tab switches.
+    pub mode: RouteMode,
+    /// What the current plan was made for, so it is only re-planned when that changes.
+    key: Option<(Vec2, Vec2, RouteMode)>,
 }
 
 #[derive(Component)]
@@ -98,6 +103,12 @@ fn tool_hotkeys(
     }
     if keys.just_pressed(KeyCode::Digit2) || keys.just_pressed(KeyCode::KeyB) {
         *tool = Tool::Bulldoze;
+    }
+    if keys.just_pressed(KeyCode::Tab) && *tool == Tool::Road {
+        draft.mode = match draft.mode {
+            RouteMode::Direct => RouteMode::Detour,
+            RouteMode::Detour => RouteMode::Direct,
+        };
     }
     if keys.just_pressed(KeyCode::Escape) {
         // First Esc drops the road being drawn, second leaves the tool.
@@ -160,9 +171,28 @@ fn road_tool(
         draft.snap = None;
         return;
     };
-    let snap = net.snap(ground.xz(), &heightmap);
+    let mut snap = net.snap(ground.xz(), &heightmap);
+    // A free end point moves in steps: planning a long road takes a few milliseconds, the
+    // detour search more, so it is not redone for every pixel the mouse moves.
+    if snap.kind == SnapKind::Free {
+        let q = if draft.mode == RouteMode::Detour { 4.0 } else { 1.0 };
+        snap.pos = (snap.pos / q).round() * q;
+        snap.height = heightmap.height_at(snap.pos);
+    }
     draft.snap = Some(snap);
-    draft.plan = draft.start.map(|start| net.plan(start, snap, &heightmap, &water, budget.money));
+    match draft.start {
+        Some(start) => {
+            let key = (start.pos, snap.pos, draft.mode);
+            if draft.key != Some(key) || draft.plan.is_none() {
+                draft.plan = Some(net.plan_route(start, snap, draft.mode, &heightmap, &water, budget.money));
+                draft.key = Some(key);
+            }
+        }
+        None => {
+            draft.plan = None;
+            draft.key = None;
+        }
+    }
 
     if !mouse.just_pressed(MouseButton::Left) {
         return;
@@ -179,15 +209,12 @@ fn road_tool(
                 return;
             }
             let end = build_road(&mut net, &mut heightmap, &mut dirty, &mut budget, &mut edited, &plan);
-            status.info(format!(
-                "Построено {:.0} м дороги за {}",
-                plan.length,
-                crate::ui::fmt_money(plan.cost)
-            ));
+            status.info(format!("Построено: {}", plan.summary()));
             // Keep drawing from where this piece ended.
             let n = &net.nodes[&end];
             draft.start = Some(SnapPoint { pos: n.pos, height: n.height, kind: SnapKind::Node(end) });
             draft.plan = None;
+            draft.key = None;
         }
         _ => {}
     }
@@ -205,9 +232,9 @@ pub fn build_road(
     let end = net.build(plan);
     budget.money -= plan.cost;
     let (min, max) = plan
-        .points
+        .path
         .iter()
-        .fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(p.pos), hi.max(p.pos)));
+        .fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())));
     reshape_terrain(net, heightmap, dirty, min, max);
     edited.write(TerrainEdited { min, max });
     end
@@ -253,16 +280,17 @@ pub fn demolish_road(
     budget: &mut Budget,
     seg: crate::roads::SegId,
 ) -> Option<(f32, i64)> {
-    let (a, b) = net.remove_segment(seg)?;
-    let len = a.xz().distance(b.xz());
-    let refund = (len.round() as i64) * COST_PER_METER / 2;
+    let removed = net.remove_segment(seg)?;
+    let refund = removed.cost / 2;
     budget.money += refund;
-    reshape_terrain(net, heightmap, dirty, a.xz().min(b.xz()), a.xz().max(b.xz()));
-    Some((len, refund))
+    let (min, max) = removed.bounds();
+    reshape_terrain(net, heightmap, dirty, min, max);
+    Some((removed.length(), refund))
 }
 
 fn update_preview(
     draft: Res<RoadDraft>,
+    heightmap: Res<Heightmap>,
     assets: Res<RoadAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut preview: Query<
@@ -275,7 +303,9 @@ fn update_preview(
     };
     match &draft.plan {
         Some(plan) if draft.start.is_some() => {
-            let _ = meshes.insert(mesh.id(), preview_mesh(plan));
+            if draft.is_changed() {
+                let _ = meshes.insert(mesh.id(), preview_mesh(plan, &heightmap));
+            }
             let wanted = if plan.is_valid() { &assets.preview_ok } else { &assets.preview_bad };
             if material.0 != *wanted {
                 material.0 = wanted.clone();
@@ -292,8 +322,19 @@ fn draw_tool_gizmos(
     tool: Res<Tool>,
     draft: Res<RoadDraft>,
     net: Res<RoadNetwork>,
+    heightmap: Res<Heightmap>,
     mut gizmos: Gizmos,
 ) {
+    // Both edges of a road along its centreline.
+    let outline = |g: &mut Gizmos, pts: &[Vec3], color: &dyn Fn(usize) -> Color| {
+        for (i, w) in pts.windows(2).enumerate() {
+            let dir = (w[1] - w[0]).normalize_or_zero();
+            let side = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero() * crate::roads::HALF_WIDTH;
+            let up = Vec3::Y * 0.6;
+            g.line(w[0] + side + up, w[1] + side + up, color(i));
+            g.line(w[0] - side + up, w[1] - side + up, color(i));
+        }
+    };
     let circle = |g: &mut Gizmos, p: Vec3, r: f32, c: Color| {
         g.circle(
             Isometry3d::new(p + Vec3::Y * 0.6, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
@@ -315,21 +356,16 @@ fn draw_tool_gizmos(
                 circle(&mut gizmos, s.world(), 4.0, Color::srgb(0.3, 0.7, 1.0));
             }
             if let Some(plan) = &draft.plan {
-                let color = if plan.is_valid() {
-                    Color::srgb(0.35, 0.75, 1.0)
-                } else {
-                    Color::srgb(1.0, 0.35, 0.3)
+                let base = if plan.is_valid() { [0.35, 0.75, 1.0] } else { [1.0, 0.35, 0.3] };
+                let pts: Vec<Vec3> =
+                    (0..plan.path.len()).map(|i| plan.path[i].with_y(preview_height(plan, i, &heightmap))).collect();
+                let color = |i: usize| {
+                    let t = span_tint(plan.spans.get(i).copied().unwrap_or(Span::Ground));
+                    Color::srgb(base[0] * t[0], base[1] * t[1], base[2] * t[2])
                 };
-                for w in plan.points.windows(2) {
-                    let (a, b) = (w[0].world(), w[1].world());
-                    let dir = (b - a).normalize_or_zero();
-                    let side = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero() * crate::roads::HALF_WIDTH;
-                    let up = Vec3::Y * 0.6;
-                    gizmos.line(a + side + up, b + side + up, color);
-                    gizmos.line(a - side + up, b - side + up, color);
-                }
-                for p in plan.points.iter().skip(1).take(plan.points.len().saturating_sub(2)) {
-                    circle(&mut gizmos, p.world(), 3.5, Color::srgb(1.0, 0.85, 0.3));
+                outline(&mut gizmos, &pts, &color);
+                for &(i, _) in plan.points.iter().skip(1).take(plan.points.len().saturating_sub(2)) {
+                    circle(&mut gizmos, plan.path[i], 3.5, Color::srgb(1.0, 0.85, 0.3));
                 }
             }
         }
@@ -337,15 +373,9 @@ fn draw_tool_gizmos(
             if let Some(seg) = draft.hover_segment
                 && net.segments.contains_key(&seg)
             {
-                let (a, b) = net.segment_ends(seg);
-                let dir = (b - a).normalize();
-                let side = Vec3::new(-dir.z, 0.0, dir.x).normalize() * crate::roads::HALF_WIDTH;
-                let up = Vec3::Y * 0.6;
+                let s = &net.segments[&seg];
                 let red = Color::srgb(1.0, 0.25, 0.2);
-                gizmos.line(a + side + up, b + side + up, red);
-                gizmos.line(a - side + up, b - side + up, red);
-                gizmos.line(a + side + up, a - side + up, red);
-                gizmos.line(b + side + up, b - side + up, red);
+                outline(&mut gizmos, &s.path, &|_| red);
             }
         }
         Tool::Inspect => {}

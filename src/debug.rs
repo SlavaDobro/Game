@@ -10,7 +10,8 @@ use bevy::{
 
 use crate::camera::RtsCamera;
 use crate::economy::Budget;
-use crate::roads::{RoadNetwork, TerrainEdited};
+use crate::road_route::Span;
+use crate::roads::{RoadNetwork, RouteMode, TerrainEdited};
 use crate::terrain::{DirtyChunks, Heightmap};
 use crate::tools::{build_road, demolish_road};
 
@@ -38,24 +39,29 @@ fn screenshot_on_f12(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>) {
     }
 }
 
-/// Demo roads: (from, to) pairs in world XZ, drawn one after another.
-const DEMO_ROADS: &[((f32, f32), (f32, f32))] = &[
+/// Demo roads: (from, to) pairs in world XZ and how to route them, drawn one after another.
+const DEMO_ROADS: &[((f32, f32), (f32, f32), RouteMode)] = &[
     // Main street along the valley, east of the river.
-    ((60.0, -160.0), (70.0, 40.0)),
-    ((70.0, 40.0), (55.0, 230.0)),
+    ((60.0, -160.0), (70.0, 40.0), RouteMode::Direct),
+    ((70.0, 40.0), (55.0, 230.0), RouteMode::Direct),
     // Cross streets.
-    ((10.0, -60.0), (190.0, -70.0)),
-    ((30.0, 120.0), (200.0, 135.0)),
-    ((140.0, -150.0), (150.0, 220.0)),
+    ((10.0, -60.0), (190.0, -70.0), RouteMode::Direct),
+    ((30.0, 120.0), (200.0, 135.0), RouteMode::Direct),
+    ((140.0, -150.0), (150.0, 220.0), RouteMode::Direct),
     // A road climbing into the hills (gets a cut / embankment).
-    ((150.0, 220.0), (300.0, 300.0)),
-    // Attempt across the river: must be rejected.
-    ((10.0, 40.0), (-120.0, 40.0)),
+    ((150.0, 220.0), (300.0, 300.0), RouteMode::Direct),
+    // Across the river: a bridge.
+    ((10.0, 40.0), (-120.0, 40.0), RouteMode::Direct),
+    // Through the southern mountains: a tunnel.
+    ((-40.0, -404.0), (179.0, -366.0), RouteMode::Direct),
+    // Over the same range, around the peak: a detour along the slopes.
+    ((88.0, -196.0), (59.0, -426.0), RouteMode::Detour),
 ];
 
 #[allow(clippy::too_many_arguments)]
 fn demo_script(
     mut frame: Local<u32>,
+    mut portals: Local<Vec<(Vec3, Vec3)>>,
     mut net: ResMut<RoadNetwork>,
     mut heightmap: ResMut<Heightmap>,
     mut dirty: ResMut<DirtyChunks>,
@@ -87,16 +93,28 @@ fn demo_script(
         }
         60 => shot(&mut commands, "01-overview"),
         70 => {
-            for &((x0, z0), (x1, z1)) in DEMO_ROADS {
+            for &((x0, z0), (x1, z1), mode) in DEMO_ROADS {
                 let start = net.snap(Vec2::new(x0, z0), &heightmap);
                 let end = net.snap(Vec2::new(x1, z1), &heightmap);
-                let plan = net.plan(start, end, &heightmap, &water, budget.money);
+                let t = std::time::Instant::now();
+                let plan = net.plan_route(start, end, mode, &heightmap, &water, budget.money);
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
                 match &plan.error {
                     None => {
+                        // Tunnel mouths, for the close-up: position and outward direction.
+                        for (i, w) in plan.spans.windows(2).enumerate() {
+                            let p = plan.path[i + 1];
+                            if w[0] == Span::Ground && w[1] == Span::Tunnel {
+                                portals.push((p, (plan.path[i] - p).normalize()));
+                            }
+                            if w[0] == Span::Tunnel && w[1] == Span::Ground {
+                                portals.push((p, (plan.path[i + 2] - p).normalize()));
+                            }
+                        }
                         build_road(&mut net, &mut heightmap, &mut dirty, &mut budget, &mut edited, &plan);
-                        info!("demo road ({x0},{z0})->({x1},{z1}) built, {} points", plan.points.len());
+                        info!("demo road ({x0},{z0})->({x1},{z1}) {mode:?} built in {ms:.1} ms: {}", plan.summary());
                     }
-                    Some(e) => info!("demo road ({x0},{z0})->({x1},{z1}) rejected: {e}"),
+                    Some(e) => info!("demo road ({x0},{z0})->({x1},{z1}) {mode:?} rejected ({ms:.1} ms): {e}"),
                 }
             }
             cam.snap_to(ground(&heightmap, 100.0, 40.0), 0.7, 0.75, 380.0);
@@ -109,7 +127,7 @@ fn demo_script(
         185 => {
             // Bulldoze the hill road: the ground must return to its natural shape.
             let money = budget.money;
-            match net.segment_near(Vec2::new(225.0, 260.0), 8.0) {
+            match net.segment_near(Vec2::new(225.0, 260.0), 60.0) {
                 Some(seg) => {
                     let r = demolish_road(&mut net, &mut heightmap, &mut dirty, &mut budget, seg);
                     info!("demo bulldoze: {r:?}, money {money} -> {}", budget.money);
@@ -143,7 +161,23 @@ fn demo_script(
         365 => shot(&mut commands, "08-forest-close"),
         370 => cam.snap_to(ground(&heightmap, 60.0, 120.0), 0.8, 0.5, 160.0),
         400 => shot(&mut commands, "09-forest-above"),
-        410 => {
+        410 => cam.snap_to(ground(&heightmap, -55.0, 40.0), 0.6, 0.4, 130.0),
+        440 => shot(&mut commands, "10-bridge"),
+        445 => cam.snap_to(ground(&heightmap, 80.0, -340.0), 0.2, 0.75, 520.0),
+        475 => shot(&mut commands, "11-mountain-roads"),
+        480 => {
+            if let Some(&(p, out)) = portals.first() {
+                cam.snap_to(p, out.x.atan2(out.z), 0.3, 70.0);
+            }
+        }
+        510 => shot(&mut commands, "12-tunnel-portal"),
+        515 => {
+            if let Some(&(p, out)) = portals.get(1) {
+                cam.snap_to(p, out.x.atan2(out.z), 0.3, 70.0);
+            }
+        }
+        545 => shot(&mut commands, "13-tunnel-portal-2"),
+        550 => {
             exit.write(AppExit::Success);
         }
         _ => {}

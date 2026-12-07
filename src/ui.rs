@@ -147,6 +147,7 @@ fn spawn_hud(mut commands: Commands) {
                      средняя кнопка мыши — поворот и наклон\n\
                      1 — дорога, 2 — снос, Esc — отмена\n\
                      ЛКМ — точка дороги, ПКМ — прервать\n\
+                     Tab — дорога напрямую / в объезд\n\
                      F12 — скриншот"
                 ),
                 font(13.0),
@@ -293,14 +294,13 @@ fn update_status(
             Tool::Road => match &draft.plan {
                 Some(plan) if draft.start.is_some() => match &plan.error {
                     Some(e) => (e.clone(), ERROR),
-                    None => (
-                        format!(
-                            "{:.0} м · {} · ЛКМ — построить, ПКМ — прервать",
-                            plan.length,
-                            fmt_money(plan.cost)
-                        ),
-                        TEXT,
-                    ),
+                    None => {
+                        let other = match draft.mode {
+                            crate::roads::RouteMode::Direct => "Tab — в объезд",
+                            crate::roads::RouteMode::Detour => "Tab — напрямую",
+                        };
+                        (format!("{} · ЛКМ — построить · {other}", plan.summary()), TEXT)
+                    }
                 },
                 _ => ("Щёлкните, чтобы начать дорогу".to_string(), TEXT),
             },

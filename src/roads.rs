@@ -1,15 +1,21 @@
-//! Road network: a graph of nodes and straight segments laid over the terrain.
+//! Road network: a graph of nodes joined by segments.
 //!
-//! Each segment has a linear height profile between its two nodes, so the road surface is a
-//! plane. Terrain vertices near the road are pulled onto that plane (cut and fill), blending back
-//! to the natural ground further away. Because the terrain triangles under the road then lie
-//! exactly on the road plane, the road mesh can be a few flat quads.
+//! A segment follows a centreline of stations a few metres apart (straights, curves, detours)
+//! with a height profile planned by [`road_route`]: on the ground the road is cut into hillsides
+//! and carried on embankments, deep valleys and water are crossed by bridges and mountains by
+//! tunnels. Grades never exceed [`road_route::MAX_GRADE`].
+//!
+//! Terrain vertices near ground pieces are pulled onto the road surface (cut and fill), blending
+//! back to natural ground further away. Tunnels and bridges leave the ground as it is.
 
 use bevy::{
-    asset::RenderAssetUsages, mesh::PrimitiveTopology, platform::collections::HashMap,
-    platform::collections::HashSet, prelude::*,
+    asset::RenderAssetUsages,
+    mesh::PrimitiveTopology,
+    platform::collections::{HashMap, HashSet},
+    prelude::*,
 };
 
+use crate::road_route::{self, Pin, Span};
 use crate::terrain::{CELL, DirtyChunks, GRID, Heightmap, smoothstep, to_grid, vertex_pos};
 use crate::water::WaterSim;
 
@@ -17,21 +23,20 @@ use crate::water::WaterSim;
 pub const HALF_WIDTH: f32 = 5.0;
 /// Half of the carriageway (asphalt) width.
 const ASPHALT_HALF: f32 = 3.6;
-/// Terrain within this distance of the road centerline is fully flattened onto the road plane.
+/// Terrain within this distance of the road centreline is fully flattened onto the road.
 pub const FLATTEN_INNER: f32 = HALF_WIDTH + 5.0;
 /// Terrain blends back to natural ground between INNER and OUTER.
 pub const FLATTEN_OUTER: f32 = FLATTEN_INNER + 12.0;
-pub const MAX_GRADE: f32 = 0.10;
-const MAX_EARTHWORK: f32 = 14.0;
 const SNAP_NODE: f32 = 9.0;
 const SNAP_SEGMENT: f32 = 7.0;
 const MIN_SEGMENT: f32 = 6.0;
 const MIN_ROAD: f32 = 12.0;
-const MIN_ANGLE_DEG: f32 = 25.0;
-pub const COST_PER_METER: i64 = 15;
+const MIN_ANGLE_DEG: f32 = 30.0;
 /// Sidewalks stop this far from a junction center; the junction plate fills the rest.
 const JUNCTION_TRIM: f32 = 7.5;
 const JUNCTION_RADIUS: f32 = 9.0;
+/// Bridge piers are about this far apart.
+const PIER_SPACING: f32 = 24.0;
 
 const SIDEWALK_Y: f32 = 0.24;
 const ASPHALT_Y: f32 = 0.10;
@@ -63,6 +68,71 @@ pub struct RoadNode {
 pub struct RoadSegment {
     pub a: NodeId,
     pub b: NodeId,
+    /// Centreline from `a` to `b` with road surface heights, a station every few metres.
+    pub path: Vec<Vec3>,
+    /// What carries the road between `path[i]` and `path[i + 1]`.
+    pub spans: Vec<Span>,
+    /// What it cost to build (half is refunded on demolition).
+    pub cost: i64,
+}
+
+impl RoadSegment {
+    pub fn length(&self) -> f32 {
+        poly_len(&self.path)
+    }
+
+    pub fn bounds(&self) -> (Vec2, Vec2) {
+        self.path.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())))
+    }
+
+    /// Closest centreline point to `p`: (distance along from `a`, distance to it, the point,
+    /// what carries the road there).
+    pub fn closest(&self, p: Vec2) -> (f32, f32, Vec3, Span) {
+        let mut best = (0.0, f32::MAX, self.path[0], Span::Ground);
+        let mut s = 0.0;
+        for (k, w) in self.path.windows(2).enumerate() {
+            let len = w[0].xz().distance(w[1].xz());
+            let (t, d) = closest_on_segment(p, w[0].xz(), w[1].xz());
+            if d < best.1 {
+                best = (s + t * len, d, w[0].lerp(w[1], t), self.spans[k]);
+            }
+            s += len;
+        }
+        best
+    }
+
+    /// Piece index and fraction for a distance along the centreline.
+    fn locate(&self, along: f32) -> (usize, f32) {
+        let mut s = 0.0;
+        for (k, w) in self.path.windows(2).enumerate() {
+            let len = w[0].xz().distance(w[1].xz());
+            if along <= s + len || k == self.path.len() - 2 {
+                return (k, ((along - s) / len.max(1e-6)).clamp(0.0, 1.0));
+            }
+            s += len;
+        }
+        (0, 0.0)
+    }
+
+    /// Direction in which the road leaves its `a` end (or `b` end).
+    fn leaving_dir(&self, from_a: bool) -> Vec2 {
+        let n = self.path.len();
+        let (start, step): (usize, isize) = if from_a { (0, 1) } else { (n - 1, -1) };
+        let origin = self.path[start].xz();
+        let mut i = start as isize + step;
+        while i >= 0 && (i as usize) < n {
+            let q = self.path[i as usize].xz();
+            if q.distance(origin) >= 3.0 || i == 0 || i as usize == n - 1 {
+                return (q - origin).normalize_or(Vec2::X);
+            }
+            i += step;
+        }
+        Vec2::X
+    }
+}
+
+pub fn poly_len(path: &[Vec3]) -> f32 {
+    path.windows(2).map(|w| w[0].xz().distance(w[1].xz())).sum()
 }
 
 /// Sent whenever roads reshape the ground in a rectangle (world XZ).
@@ -88,7 +158,7 @@ pub struct RoadNetwork {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SnapKind {
     Node(NodeId),
-    /// A point along an existing segment, `t` in 0..1 from `a` to `b`.
+    /// A point on an existing segment, the distance along it from its `a` end.
     Segment(SegId, f32),
     Free,
 }
@@ -106,18 +176,61 @@ impl SnapPoint {
     }
 }
 
+/// How the horizontal line of a new road is chosen.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum RouteMode {
+    /// Straight at the target (or a curve continuing the road it starts from); mountains get
+    /// tunnels, valleys and water get bridges.
+    #[default]
+    Direct,
+    /// Around obstacles, following the lie of the land.
+    Detour,
+}
+
 /// A proposed road, checked against the rules but not yet built.
 #[derive(Clone, Debug)]
 pub struct RoadPlan {
-    pub points: Vec<SnapPoint>,
+    /// Centreline with road heights.
+    pub path: Vec<Vec3>,
+    /// What carries the road between consecutive stations.
+    pub spans: Vec<Span>,
+    /// Where the road meets the network or ends: station index and what is there.
+    pub points: Vec<(usize, SnapPoint)>,
+    /// Station indices of every crossing with existing roads (junctions and overpasses).
+    pub crossings: Vec<usize>,
     pub length: f32,
     pub cost: i64,
+    pub tunnel: f32,
+    pub bridge: f32,
+    pub max_grade: f32,
+    /// Crossings without a junction (one road passes over the other).
+    pub overpasses: usize,
     pub error: Option<String>,
 }
 
 impl RoadPlan {
     pub fn is_valid(&self) -> bool {
         self.error.is_none()
+    }
+
+    /// "1 240 м · 25 400 ¤ · уклон до 7% · тоннель 300 м".
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "{:.0} м · {} · уклон до {:.0}%",
+            self.length,
+            crate::ui::fmt_money(self.cost),
+            self.max_grade * 100.0
+        );
+        if self.tunnel > 0.0 {
+            s += &format!(" · тоннель {:.0} м", self.tunnel);
+        }
+        if self.bridge > 0.0 {
+            s += &format!(" · мост {:.0} м", self.bridge);
+        }
+        if self.overpasses > 0 {
+            s += &format!(" · развязок {}", self.overpasses);
+        }
+        s
     }
 }
 
@@ -132,19 +245,24 @@ impl RoadNetwork {
         Vec3::new(n.pos.x, n.height, n.pos.y)
     }
 
-    pub fn segment_ends(&self, id: SegId) -> (Vec3, Vec3) {
-        let s = &self.segments[&id];
-        (self.node_world(s.a), self.node_world(s.b))
+    pub fn total_length(&self) -> f32 {
+        self.segments.values().map(|s| s.length()).sum()
     }
 
-    pub fn total_length(&self) -> f32 {
-        self.segments
-            .keys()
-            .map(|&id| {
-                let (a, b) = self.segment_ends(id);
-                a.xz().distance(b.xz())
-            })
-            .sum()
+    /// Direction in which segment `seg` leaves node `node`.
+    fn leaving_dir(&self, seg: SegId, node: NodeId) -> Vec2 {
+        let s = &self.segments[&seg];
+        s.leaving_dir(s.a == node)
+    }
+
+    /// A road continued from a dead end starts along that road.
+    pub fn start_tangent(&self, start: &SnapPoint) -> Option<Vec2> {
+        match start.kind {
+            SnapKind::Node(n) if self.nodes[&n].segments.len() == 1 => {
+                Some(-self.leaving_dir(self.nodes[&n].segments[0], n))
+            }
+            _ => None,
+        }
     }
 
     /// Resolves a ground position to an existing node, a point on a segment, or a free point.
@@ -161,46 +279,95 @@ impl RoadNetwork {
             return SnapPoint { pos: n.pos, height: n.height, kind: SnapKind::Node(id) };
         }
 
-        let mut best_seg: Option<(f32, SegId, f32)> = None;
-        for &id in self.segments.keys() {
-            let (a, b) = self.segment_ends(id);
-            let (t, d) = closest_on_segment(p, a.xz(), b.xz());
-            if d < SNAP_SEGMENT && best_seg.is_none_or(|(bd, _, _)| d < bd) {
-                best_seg = Some((d, id, t));
+        let mut best_seg: Option<(f32, SegId, f32, Vec3)> = None;
+        for (&id, seg) in &self.segments {
+            let (lo, hi) = seg.bounds();
+            if p.x < lo.x - SNAP_SEGMENT || p.x > hi.x + SNAP_SEGMENT || p.y < lo.y - SNAP_SEGMENT || p.y > hi.y + SNAP_SEGMENT {
+                continue;
+            }
+            let (along, d, at, span) = seg.closest(p);
+            // No junctions on bridges or in tunnels.
+            if span == Span::Ground && d < SNAP_SEGMENT && best_seg.is_none_or(|(bd, ..)| d < bd) {
+                best_seg = Some((d, id, along, at));
             }
         }
-        if let Some((_, id, t)) = best_seg {
-            let (a, b) = self.segment_ends(id);
-            let w = a.lerp(b, t);
-            return SnapPoint { pos: w.xz(), height: w.y, kind: SnapKind::Segment(id, t) };
+        if let Some((_, id, along, at)) = best_seg {
+            return SnapPoint { pos: at.xz(), height: at.y, kind: SnapKind::Segment(id, along) };
         }
 
         SnapPoint { pos: p, height: hm.height_at(p), kind: SnapKind::Free }
     }
 
-    /// Plans a straight road from `start` to `end`, splitting it where it crosses other roads.
-    pub fn plan(
+    /// The horizontal line for a road from `start` to `end`.
+    pub fn alignment(
         &self,
         start: SnapPoint,
-        end_raw: SnapPoint,
+        end: SnapPoint,
+        mode: RouteMode,
+        hm: &Heightmap,
+        water: &WaterSim,
+    ) -> Result<Vec<Vec2>, String> {
+        let tangent = self.start_tangent(&start);
+        match mode {
+            RouteMode::Direct => road_route::direct(start.pos, tangent, end.pos),
+            RouteMode::Detour => road_route::detour(start.pos, tangent, end.pos, hm, water)
+                .ok_or_else(|| "Объезд не найден".to_string()),
+        }
+    }
+
+    /// Plans a road from `start` to `end` along the line chosen by `mode`.
+    pub fn plan_route(
+        &self,
+        start: SnapPoint,
+        end: SnapPoint,
+        mode: RouteMode,
         hm: &Heightmap,
         water: &WaterSim,
         money: i64,
     ) -> RoadPlan {
-        let mut end = end_raw;
-        let fail = |points: Vec<SnapPoint>, msg: &str| RoadPlan {
-            length: points.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum(),
-            cost: 0,
-            points,
-            error: Some(msg.to_string()),
-        };
+        let line = self.alignment(start, end, mode, hm, water);
+        self.plan(start, end, line, hm, water, money)
+    }
 
-        let total = start.pos.distance(end.pos);
+    /// Plans a road along the horizontal line `alignment`: finds crossings with existing roads,
+    /// lays out the height profile and checks the rules.
+    pub fn plan(
+        &self,
+        start: SnapPoint,
+        end: SnapPoint,
+        alignment: Result<Vec<Vec2>, String>,
+        hm: &Heightmap,
+        water: &WaterSim,
+        money: i64,
+    ) -> RoadPlan {
+        let fail = |xz: &[Vec2], msg: String| {
+            let path: Vec<Vec3> = xz.iter().map(|p| Vec3::new(p.x, hm.height_at(*p), p.y)).collect();
+            let n = path.len();
+            RoadPlan {
+                length: poly_len(&path),
+                spans: vec![Span::Ground; n.saturating_sub(1)],
+                points: vec![(0, start), (n.saturating_sub(1), end)],
+                crossings: Vec::new(),
+                path,
+                cost: 0,
+                tunnel: 0.0,
+                bridge: 0.0,
+                max_grade: 0.0,
+                overpasses: 0,
+                error: Some(msg),
+            }
+        };
+        let mut xz = match alignment {
+            Ok(v) if v.len() >= 2 => v,
+            Ok(_) => return fail(&[start.pos, end.pos], "Слишком короткая дорога".into()),
+            Err(e) => return fail(&[start.pos, end.pos], e),
+        };
+        let total = cumulative(&xz).last().copied().unwrap_or(0.0);
         if total < MIN_ROAD {
-            return fail(vec![start, end], "Слишком короткая дорога");
+            return fail(&xz, "Слишком короткая дорога".into());
         }
-        if !Heightmap::in_bounds(start.pos, 12.0) || !Heightmap::in_bounds(end.pos, 12.0) {
-            return fail(vec![start, end], "Слишком близко к краю карты");
+        if xz.iter().any(|p| !Heightmap::in_bounds(*p, 12.0)) {
+            return fail(&xz, "Слишком близко к краю карты".into());
         }
 
         // Segments touched by the endpoints themselves are not "crossings".
@@ -215,76 +382,181 @@ impl RoadNetwork {
             }
         }
 
-        // Find crossings with existing roads.
-        let mut crossings: Vec<(f32, SnapPoint)> = Vec::new();
+        // Crossings with existing roads.
+        struct Crossing {
+            s: f32,
+            at: Vec2,
+            snap: Option<SnapPoint>,
+            pin: Pin,
+        }
+        let cum = cumulative(&xz);
+        let (lo, hi) = xz.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let mut crossings: Vec<Crossing> = Vec::new();
         for (&sid, seg) in &self.segments {
             if skip.contains(&sid) {
                 continue;
             }
-            let (a, b) = self.segment_ends(sid);
-            let Some((t, u)) = intersect(start.pos, end.pos, a.xz(), b.xz()) else {
-                continue;
-            };
-            let seg_len = a.xz().distance(b.xz());
-            let point = if u * seg_len < SNAP_NODE {
-                let n = &self.nodes[&seg.a];
-                SnapPoint { pos: n.pos, height: n.height, kind: SnapKind::Node(seg.a) }
-            } else if (1.0 - u) * seg_len < SNAP_NODE {
-                let n = &self.nodes[&seg.b];
-                SnapPoint { pos: n.pos, height: n.height, kind: SnapKind::Node(seg.b) }
-            } else {
-                let w = a.lerp(b, u);
-                SnapPoint { pos: w.xz(), height: w.y, kind: SnapKind::Segment(sid, u) }
-            };
-            crossings.push((t, point));
-        }
-        crossings.sort_by(|x, y| x.0.total_cmp(&y.0));
-
-        let mut points = vec![start];
-        for (_, c) in crossings {
-            let last = points.last().unwrap();
-            if let (SnapKind::Node(x), SnapKind::Node(y)) = (last.kind, c.kind)
-                && x == y
-            {
+            let (slo, shi) = seg.bounds();
+            if slo.x > hi.x || shi.x < lo.x || slo.y > hi.y || shi.y < lo.y {
                 continue;
             }
-            points.push(c);
+            let seg_len = seg.length();
+            let mut s_ex = 0.0;
+            for (k, w) in seg.path.windows(2).enumerate() {
+                let (ea, eb) = (w[0], w[1]);
+                let len_k = ea.xz().distance(eb.xz());
+                for j in 0..xz.len() - 1 {
+                    let Some((t, u)) = intersect(xz[j], xz[j + 1], ea.xz(), eb.xz()) else {
+                        continue;
+                    };
+                    let s_new = cum[j] + t * (cum[j + 1] - cum[j]);
+                    if s_new < 0.5 || s_new > total - 0.5 {
+                        continue;
+                    }
+                    let along = s_ex + u * len_k;
+                    let at = ea.lerp(eb, u);
+                    let crossing = if seg.spans[k] == Span::Ground {
+                        let snap = if along < SNAP_NODE {
+                            let n = &self.nodes[&seg.a];
+                            SnapPoint { pos: n.pos, height: n.height, kind: SnapKind::Node(seg.a) }
+                        } else if seg_len - along < SNAP_NODE {
+                            let n = &self.nodes[&seg.b];
+                            SnapPoint { pos: n.pos, height: n.height, kind: SnapKind::Node(seg.b) }
+                        } else {
+                            SnapPoint { pos: at.xz(), height: at.y, kind: SnapKind::Segment(sid, along) }
+                        };
+                        Crossing { s: s_new, at: at.xz(), snap: Some(snap), pin: Pin { height: snap.height, junction: true } }
+                    } else {
+                        Crossing { s: s_new, at: at.xz(), snap: None, pin: Pin { height: at.y, junction: false } }
+                    };
+                    crossings.push(crossing);
+                }
+                s_ex += len_k;
+            }
         }
+        crossings.sort_by(|a, b| a.s.total_cmp(&b.s));
+        // The same node (or the shared station of two pieces) found twice.
+        crossings.dedup_by(|b, a| {
+            let same_node = matches!((a.snap.map(|s| s.kind), b.snap.map(|s| s.kind)),
+                (Some(SnapKind::Node(x)), Some(SnapKind::Node(y))) if x == y);
+            same_node || (b.s - a.s).abs() < 0.5
+        });
 
-        // A free end point may rise or sink to keep the grade legal (becoming a cut or embankment).
-        if end.kind == SnapKind::Free {
-            let prev = points.last().unwrap();
-            let len = prev.pos.distance(end.pos);
-            let max_dh = len * MAX_GRADE * 0.98;
-            end.height = end.height.clamp(prev.height - max_dh, prev.height + max_dh);
-        }
-        points.push(end);
-        // Same for a free start point when it is the first piece.
-        if start.kind == SnapKind::Free && points.len() >= 2 {
-            let next = points[1];
-            let len = next.pos.distance(start.pos);
-            let max_dh = len * MAX_GRADE * 0.98;
-            if next.kind != SnapKind::Free {
-                points[0].height = points[0].height.clamp(next.height - max_dh, next.height + max_dh);
+        // Junctions at existing nodes: bend the line gently so it passes through the node.
+        for c in &mut crossings {
+            if let Some(SnapPoint { pos, kind: SnapKind::Node(_), .. }) = c.snap {
+                let offset = pos - c.at;
+                let n = xz.len();
+                for i in 1..n - 1 {
+                    let w = (1.0 - (cum[i] - c.s).abs() / 20.0).max(0.0);
+                    let ends = (cum[i] / 10.0).min((total - cum[i]) / 10.0).min(1.0);
+                    xz[i] += offset * w * ends;
+                }
+                c.at = pos;
             }
         }
 
-        let length: f32 = points.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum();
-        let cost = (length.round() as i64) * COST_PER_METER;
-        let mut plan = RoadPlan { points, length, cost, error: None };
-        plan.error = self.validate(&plan, hm, water, money);
+        // Stations: the line plus a station exactly at every crossing.
+        let mut stations: Vec<Vec2> = Vec::with_capacity(xz.len() + crossings.len());
+        let mut pins: Vec<Option<Pin>> = Vec::with_capacity(xz.len() + crossings.len());
+        let mut crossing_station: Vec<usize> = Vec::with_capacity(crossings.len());
+        let mut next_crossing = 0;
+        for (i, p) in xz.iter().enumerate() {
+            while next_crossing < crossings.len() && crossings[next_crossing].s < cum[i] {
+                crossing_station.push(stations.len());
+                stations.push(crossings[next_crossing].at);
+                pins.push(Some(crossings[next_crossing].pin));
+                next_crossing += 1;
+            }
+            let is_end = i == 0 || i == xz.len() - 1;
+            if !is_end && crossings.iter().any(|c| (c.s - cum[i]).abs() < 1.0) {
+                continue;
+            }
+            stations.push(*p);
+            pins.push(None);
+        }
+
+        let ends = [
+            (start.kind != SnapKind::Free).then_some(start.height),
+            (end.kind != SnapKind::Free).then_some(end.height),
+        ];
+        let profile = match road_route::profile(&stations, &pins, ends, hm, water) {
+            Ok(p) => p,
+            Err(e) => return fail(&stations, e),
+        };
+        let path: Vec<Vec3> = stations
+            .iter()
+            .zip(&profile.heights)
+            .map(|(p, h)| Vec3::new(p.x, *h, p.y))
+            .collect();
+        let n = path.len();
+
+        let mut points = vec![(0, SnapPoint { height: path[0].y, ..start })];
+        let mut overpasses = 0;
+        for (c, &st) in crossings.iter().zip(&crossing_station) {
+            match c.snap {
+                Some(snap) if profile.stations[st] == Span::Ground => {
+                    points.push((st, SnapPoint { pos: path[st].xz(), height: path[st].y, ..snap }));
+                }
+                _ => overpasses += 1,
+            }
+        }
+        points.push((n - 1, SnapPoint { height: path[n - 1].y, ..end }));
+
+        // Statistics and price.
+        let mut cost = 0.0;
+        let (mut tunnel, mut bridge, mut max_grade) = (0.0, 0.0, 0.0f32);
+        for (i, w) in path.windows(2).enumerate() {
+            let len = w[0].xz().distance(w[1].xz());
+            if len > 0.05 {
+                max_grade = max_grade.max((w[1].y - w[0].y).abs() / len);
+            }
+            match profile.pieces[i] {
+                Span::Ground => {
+                    let mid = w[0].lerp(w[1], 0.5);
+                    let depth = (mid.y - hm.height_at(mid.xz())).abs();
+                    cost += len * (road_route::PRICE_ROAD + 1.2 * depth);
+                }
+                Span::Tunnel => {
+                    tunnel += len;
+                    cost += len * road_route::PRICE_TUNNEL;
+                }
+                Span::Bridge => {
+                    bridge += len;
+                    cost += len * road_route::PRICE_BRIDGE;
+                }
+            }
+            if i > 0 && profile.pieces[i] != profile.pieces[i - 1] {
+                let structure = if profile.pieces[i] == Span::Ground { profile.pieces[i - 1] } else { profile.pieces[i] };
+                cost += if structure == Span::Tunnel { road_route::PRICE_PORTAL } else { road_route::PRICE_ABUTMENT };
+            }
+        }
+
+        let mut plan = RoadPlan {
+            length: poly_len(&path),
+            path,
+            spans: profile.pieces,
+            points,
+            crossings: crossing_station,
+            cost: (cost / 10.0).round() as i64 * 10,
+            tunnel,
+            bridge,
+            max_grade,
+            overpasses,
+            error: None,
+        };
+        plan.error = self.validate(&plan, money);
         plan
     }
 
-    fn validate(&self, plan: &RoadPlan, hm: &Heightmap, water: &WaterSim, money: i64) -> Option<String> {
-        let pts = &plan.points;
-        for w in pts.windows(2) {
-            let (p, q) = (w[0], w[1]);
-            let len = p.pos.distance(q.pos);
-            if len < MIN_SEGMENT {
+    fn validate(&self, plan: &RoadPlan, money: i64) -> Option<String> {
+        let cum: Vec<f32> = cumulative(&plan.path.iter().map(|p| p.xz()).collect::<Vec<_>>());
+        for w in plan.points.windows(2) {
+            let ((ia, a), (ib, b)) = (w[0], w[1]);
+            if cum[ib] - cum[ia] < MIN_SEGMENT {
                 return Some("Слишком близко к перекрёстку".into());
             }
-            if let (SnapKind::Node(x), SnapKind::Node(y)) = (p.kind, q.kind)
+            if let (SnapKind::Node(x), SnapKind::Node(y)) = (a.kind, b.kind)
                 && self.nodes[&x].segments.iter().any(|s| {
                     let seg = &self.segments[s];
                     (seg.a == x && seg.b == y) || (seg.a == y && seg.b == x)
@@ -292,36 +564,14 @@ impl RoadNetwork {
             {
                 return Some("Здесь дорога уже есть".into());
             }
-            let grade = (q.height - p.height).abs() / len;
-            if grade > MAX_GRADE + 0.001 {
-                return Some(format!(
-                    "Слишком круто: уклон {:.0}% (не больше {:.0}%)",
-                    grade * 100.0,
-                    MAX_GRADE * 100.0
-                ));
-            }
-            // Walk along the piece and inspect the ground.
-            let steps = (len / 2.0).ceil() as usize;
-            let mut worst = 0.0f32;
-            for k in 0..=steps {
-                let t = k as f32 / steps as f32;
-                let xz = p.pos.lerp(q.pos, t);
-                let road_h = p.height + (q.height - p.height) * t;
-                if water.is_wet(xz) {
-                    return Some("Нельзя строить по воде (мосты появятся позже)".into());
-                }
-                worst = worst.max((road_h - hm.height_at(xz)).abs());
-            }
-            if worst > MAX_EARTHWORK {
-                return Some(format!(
-                    "Слишком большой перепад рельефа: {:.0} м (не больше {:.0} м). Поставьте промежуточную точку",
-                    worst, MAX_EARTHWORK
-                ));
-            }
-            // Angles against roads already meeting at either end of the piece.
-            for (at, other) in [(p, q), (q, p)] {
-                let dir = (other.pos - at.pos).normalize();
-                if let Some(min) = self.min_angle_at(at, dir)
+        }
+        // Angles against roads already meeting at the junction points.
+        for &(idx, p) in &plan.points {
+            for step in [-1isize, 1] {
+                let Some(dir) = path_dir(&plan.path, idx, step) else {
+                    continue;
+                };
+                if let Some(min) = self.min_angle_at(p, dir)
                     && min < MIN_ANGLE_DEG
                 {
                     return Some(format!(
@@ -329,10 +579,9 @@ impl RoadNetwork {
                     ));
                 }
             }
-            // Keep parallel roads from overlapping.
-            if let Some(msg) = self.check_clearance(p, q) {
-                return Some(msg);
-            }
+        }
+        if let Some(msg) = self.check_clearance(plan, &cum) {
+            return Some(msg);
         }
         if money < plan.cost {
             return Some(format!("Не хватает денег: нужно {}", crate::ui::fmt_money(plan.cost)));
@@ -345,15 +594,16 @@ impl RoadNetwork {
         let mut dirs: Vec<Vec2> = Vec::new();
         match at.kind {
             SnapKind::Node(n) => {
-                for s in &self.nodes[&n].segments {
-                    let seg = &self.segments[s];
-                    let other = if seg.a == n { seg.b } else { seg.a };
-                    dirs.push((self.nodes[&other].pos - at.pos).normalize());
+                for &s in &self.nodes[&n].segments {
+                    dirs.push(self.leaving_dir(s, n));
                 }
             }
-            SnapKind::Segment(s, _) => {
-                let (a, b) = self.segment_ends(s);
-                let d = (b.xz() - a.xz()).normalize();
+            SnapKind::Segment(s, along) => {
+                let seg = &self.segments[&s];
+                let a = seg.path[seg.locate((along - 2.0).max(0.0)).0].xz();
+                let (k, t) = seg.locate((along + 2.0).min(seg.length()));
+                let b = seg.path[k].xz().lerp(seg.path[k + 1].xz(), t);
+                let d = (b - a).normalize_or(Vec2::X);
                 dirs.push(d);
                 dirs.push(-d);
             }
@@ -364,25 +614,28 @@ impl RoadNetwork {
             .min_by(|a, b| a.total_cmp(b))
     }
 
-    fn check_clearance(&self, p: SnapPoint, q: SnapPoint) -> Option<String> {
-        let len = p.pos.distance(q.pos);
-        let steps = (len / 3.0).ceil() as usize;
-        let near_end = HALF_WIDTH * 2.0 + 6.0;
-        for k in 0..=steps {
-            let t = k as f32 / steps as f32;
-            let along = t * len;
-            if along < near_end || len - along < near_end {
+    /// Keeps parallel roads at the same level from overlapping.
+    fn check_clearance(&self, plan: &RoadPlan, cum: &[f32]) -> Option<String> {
+        let near_mark = HALF_WIDTH * 2.0 + 6.0;
+        let marks: Vec<f32> = plan
+            .points
+            .iter()
+            .map(|(i, _)| cum[*i])
+            .chain(plan.crossings.iter().map(|i| cum[*i]))
+            .collect();
+        let limit = HALF_WIDTH * 2.0 - 0.5;
+        for (i, p) in plan.path.iter().enumerate() {
+            let piece = plan.spans[i.min(plan.spans.len() - 1)];
+            if piece != Span::Ground || marks.iter().any(|m| (m - cum[i]).abs() < near_mark) {
                 continue;
             }
-            let x = p.pos.lerp(q.pos, t);
-            for &sid in self.segments.keys() {
-                let (a, b) = self.segment_ends(sid);
-                let (_, d) = closest_on_segment(x, a.xz(), b.xz());
-                if d < HALF_WIDTH * 2.0 - 0.5 {
-                    // A proper crossing is fine: that is handled as a junction.
-                    if intersect(p.pos, q.pos, a.xz(), b.xz()).is_some() {
-                        continue;
-                    }
+            for seg in self.segments.values() {
+                let (lo, hi) = seg.bounds();
+                if p.x < lo.x - limit || p.x > hi.x + limit || p.z < lo.y - limit || p.z > hi.y + limit {
+                    continue;
+                }
+                let (_, d, at, span) = seg.closest(p.xz());
+                if d < limit && span == Span::Ground && (at.y - p.y).abs() < 5.0 {
                     return Some("Слишком близко к другой дороге".into());
                 }
             }
@@ -397,9 +650,9 @@ impl RoadNetwork {
         id
     }
 
-    fn add_segment(&mut self, a: NodeId, b: NodeId) -> SegId {
+    fn add_segment(&mut self, a: NodeId, b: NodeId, path: Vec<Vec3>, spans: Vec<Span>, cost: i64) -> SegId {
         let id = SegId(self.alloc());
-        self.segments.insert(id, RoadSegment { a, b });
+        self.segments.insert(id, RoadSegment { a, b, path, spans, cost });
         for n in [a, b] {
             self.nodes.get_mut(&n).unwrap().segments.push(id);
             self.mark_node_dirty(n);
@@ -409,7 +662,7 @@ impl RoadNetwork {
     }
 
     /// Marks a node and every segment attached to it for a mesh rebuild
-    /// (segment ends are trimmed differently depending on what they connect to).
+    /// (segment ends are shaped differently depending on what they connect to).
     fn mark_node_dirty(&mut self, n: NodeId) {
         self.dirty_nodes.insert(n);
         if let Some(node) = self.nodes.get(&n) {
@@ -417,8 +670,7 @@ impl RoadNetwork {
         }
     }
 
-    pub fn remove_segment(&mut self, id: SegId) -> Option<(Vec3, Vec3)> {
-        let ends = self.segment_ends(id);
+    pub fn remove_segment(&mut self, id: SegId) -> Option<RoadSegment> {
         let seg = self.segments.remove(&id)?;
         self.dirty_segments.insert(id);
         for n in [seg.a, seg.b] {
@@ -431,56 +683,152 @@ impl RoadNetwork {
                 self.mark_node_dirty(n);
             }
         }
-        Some(ends)
+        Some(seg)
     }
 
-    fn split_segment(&mut self, id: SegId, pos: Vec2, height: f32) -> NodeId {
-        let seg = &self.segments[&id];
-        let (a, b) = (seg.a, seg.b);
-        self.remove_segment_keep_nodes(id);
-        let mid = self.add_node(pos, height);
-        self.add_segment(a, mid);
-        self.add_segment(mid, b);
-        mid
-    }
-
-    fn remove_segment_keep_nodes(&mut self, id: SegId) {
+    fn remove_segment_keep_nodes(&mut self, id: SegId) -> RoadSegment {
         let seg = self.segments.remove(&id).unwrap();
         self.dirty_segments.insert(id);
         for n in [seg.a, seg.b] {
             self.nodes.get_mut(&n).unwrap().segments.retain(|&s| s != id);
             self.mark_node_dirty(n);
         }
+        seg
+    }
+
+    /// Splits a segment at `along` metres from its `a` end; returns the new middle node.
+    fn split_segment(&mut self, id: SegId, along: f32) -> NodeId {
+        let seg = self.remove_segment_keep_nodes(id);
+        let (k, t) = seg.locate(along);
+        let last = seg.path.len() - 1;
+        let (path1, spans1, path2, spans2);
+        if t < 0.05 && k > 0 {
+            path1 = seg.path[..=k].to_vec();
+            spans1 = seg.spans[..k].to_vec();
+            path2 = seg.path[k..].to_vec();
+            spans2 = seg.spans[k..].to_vec();
+        } else if t > 0.95 && k + 1 < last {
+            path1 = seg.path[..=k + 1].to_vec();
+            spans1 = seg.spans[..=k].to_vec();
+            path2 = seg.path[k + 1..].to_vec();
+            spans2 = seg.spans[k + 1..].to_vec();
+        } else {
+            let at = seg.path[k].lerp(seg.path[k + 1], t);
+            let mut p1 = seg.path[..=k].to_vec();
+            p1.push(at);
+            let mut p2 = vec![at];
+            p2.extend_from_slice(&seg.path[k + 1..]);
+            path1 = p1;
+            spans1 = seg.spans[..=k].to_vec();
+            path2 = p2;
+            spans2 = seg.spans[k..].to_vec();
+        }
+        let at = *path1.last().unwrap();
+        let mid = self.add_node(at.xz(), at.y);
+        let share = poly_len(&path1) / seg.length().max(1e-3);
+        let cost1 = (seg.cost as f32 * share).round() as i64;
+        self.add_segment(seg.a, mid, path1, spans1, cost1);
+        self.add_segment(mid, seg.b, path2, spans2, seg.cost - cost1);
+        mid
+    }
+
+    /// Splits whichever segment passes through `pos` (at ground level) there.
+    fn split_at(&mut self, pos: Vec2, height: f32) -> NodeId {
+        let best = self
+            .segments
+            .iter()
+            .map(|(&id, seg)| {
+                let (along, d, _, _) = seg.closest(pos);
+                (id, along, d)
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        match best {
+            Some((id, along, d)) if d < 1.0 => self.split_segment(id, along),
+            _ => self.add_node(pos, height),
+        }
     }
 
     /// Builds a validated plan. Returns the id of the last node (to continue drawing from).
     pub fn build(&mut self, plan: &RoadPlan) -> NodeId {
         let mut ids = Vec::with_capacity(plan.points.len());
-        for p in &plan.points {
+        for &(idx, p) in &plan.points {
+            let at = plan.path[idx];
             let id = match p.kind {
                 SnapKind::Node(n) => n,
-                SnapKind::Segment(s, _) => self.split_segment(s, p.pos, p.height),
-                SnapKind::Free => self.add_node(p.pos, p.height),
+                SnapKind::Segment(..) => self.split_at(at.xz(), at.y),
+                SnapKind::Free => self.add_node(at.xz(), at.y),
             };
-            ids.push(id);
+            ids.push((idx, id));
         }
-        for w in ids.windows(2) {
-            self.add_segment(w[0], w[1]);
+        let mut spent = 0;
+        for (k, w) in ids.windows(2).enumerate() {
+            let ((i0, a), (i1, b)) = (w[0], w[1]);
+            let path = plan.path[i0..=i1].to_vec();
+            let cost = if k == ids.len() - 2 {
+                plan.cost - spent
+            } else {
+                (plan.cost as f32 * poly_len(&path) / plan.length.max(1.0)).round() as i64
+            };
+            spent += cost;
+            self.add_segment(a, b, path, plan.spans[i0..i1].to_vec(), cost);
         }
-        *ids.last().unwrap()
+        ids.last().unwrap().1
     }
 
     pub fn segment_near(&self, p: Vec2, max_dist: f32) -> Option<SegId> {
         self.segments
-            .keys()
-            .filter_map(|&id| {
-                let (a, b) = self.segment_ends(id);
-                let (_, d) = closest_on_segment(p, a.xz(), b.xz());
+            .iter()
+            .filter_map(|(&id, seg)| {
+                let (_, d, _, _) = seg.closest(p);
                 (d < max_dist).then_some((d, id))
             })
             .min_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, id)| id)
     }
+
+    /// Is `p` within `r` of a road at ground level (bridges and tunnels don't count)?
+    pub fn near_ground_road(&self, p: Vec2, r: f32) -> bool {
+        self.segments.values().any(|seg| {
+            let (lo, hi) = seg.bounds();
+            if p.x < lo.x - r || p.x > hi.x + r || p.y < lo.y - r || p.y > hi.y + r {
+                return false;
+            }
+            seg.path
+                .windows(2)
+                .zip(&seg.spans)
+                .any(|(w, span)| *span == Span::Ground && closest_on_segment(p, w[0].xz(), w[1].xz()).1 < r)
+        })
+    }
+}
+
+/// Distance along a polyline at each of its points.
+fn cumulative(xz: &[Vec2]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(xz.len());
+    let mut s = 0.0;
+    for (i, p) in xz.iter().enumerate() {
+        if i > 0 {
+            s += xz[i - 1].distance(*p);
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// Direction from station `idx` of a path towards the station at least 3 m away in `step`
+/// direction (+1 forward, −1 back), if there is one.
+fn path_dir(path: &[Vec3], idx: usize, step: isize) -> Option<Vec2> {
+    let origin = path[idx].xz();
+    let mut i = idx as isize + step;
+    let mut last = None;
+    while i >= 0 && (i as usize) < path.len() {
+        let q = path[i as usize].xz();
+        last = Some(q);
+        if q.distance(origin) >= 3.0 {
+            break;
+        }
+        i += step;
+    }
+    last.map(|q| (q - origin).normalize_or(Vec2::X))
 }
 
 /// Re-shapes the terrain inside `[min, max]` from the natural ground plus all roads.
@@ -490,21 +838,76 @@ pub fn reshape_terrain(net: &RoadNetwork, hm: &mut Heightmap, dirty: &mut DirtyC
     let g0 = to_grid(min).floor().max(Vec2::ZERO);
     let g1 = to_grid(max).ceil().min(Vec2::splat(GRID as f32));
     let (i0, j0, i1, j1) = (g0.x as usize, g0.y as usize, g1.x as usize, g1.y as usize);
+    let w = i1 - i0 + 1;
+    let cells = w * (j1 - j0 + 1);
+    let mut best_w = vec![0.0f32; cells];
+    let mut best_d = vec![f32::MAX; cells];
+    let mut target = vec![0.0f32; cells];
 
-    // Only segments whose influence overlaps the region matter.
-    let segs: Vec<(Vec3, Vec3)> = net
-        .segments
-        .keys()
-        .map(|&id| net.segment_ends(id))
-        .filter(|(a, b)| {
-            let lo = a.xz().min(b.xz()) - Vec2::splat(FLATTEN_OUTER);
-            let hi = a.xz().max(b.xz()) + Vec2::splat(FLATTEN_OUTER);
-            lo.x <= max.x && hi.x >= min.x && lo.y <= max.y && hi.y >= min.y
-        })
-        .collect();
+    // Every ground piece raises or lowers the cells around it. Where a piece runs into a tunnel
+    // or onto a bridge its influence stops within a few metres (the portal or the abutment),
+    // instead of rounding off past the end.
+    for seg in net.segments.values() {
+        let (lo, hi) = seg.bounds();
+        if lo.x - FLATTEN_OUTER > max.x || hi.x + FLATTEN_OUTER < min.x || lo.y - FLATTEN_OUTER > max.y || hi.y + FLATTEN_OUTER < min.y {
+            continue;
+        }
+        let n = seg.path.len();
+        for k in 0..n - 1 {
+            if seg.spans[k] != Span::Ground {
+                continue;
+            }
+            let (a, b) = (seg.path[k], seg.path[k + 1]);
+            let open_a = k > 0 && seg.spans[k - 1] != Span::Ground;
+            let open_b = k + 1 < n - 1 && seg.spans[k + 1] != Span::Ground;
+            let plo = a.xz().min(b.xz()) - Vec2::splat(FLATTEN_OUTER);
+            let phi = a.xz().max(b.xz()) + Vec2::splat(FLATTEN_OUTER);
+            let q0 = to_grid(plo).floor().max(Vec2::new(i0 as f32, j0 as f32));
+            let q1 = to_grid(phi).ceil().min(Vec2::new(i1 as f32, j1 as f32));
+            if q0.x > q1.x || q0.y > q1.y {
+                continue;
+            }
+            let ab = b.xz() - a.xz();
+            let len2 = ab.length_squared().max(1e-6);
+            let len = len2.sqrt();
+            for j in q0.y as usize..=q1.y as usize {
+                for i in q0.x as usize..=q1.x as usize {
+                    let p = vertex_pos(i, j);
+                    let t_raw = (p - a.xz()).dot(ab) / len2;
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let over = if t_raw < 0.0 && open_a {
+                        -t_raw * len
+                    } else if t_raw > 1.0 && open_b {
+                        (t_raw - 1.0) * len
+                    } else {
+                        0.0
+                    };
+                    let (d, wgt) = if over > 0.0 {
+                        if over > 4.0 {
+                            continue;
+                        }
+                        let d = (p - a.xz()).perp_dot(ab).abs() / len;
+                        (d, (1.0 - smoothstep(FLATTEN_INNER, FLATTEN_OUTER, d)) * (1.0 - smoothstep(0.0, 4.0, over)))
+                    } else {
+                        let d = p.distance(a.xz() + ab * t);
+                        if d >= FLATTEN_OUTER {
+                            continue;
+                        }
+                        (d, 1.0 - smoothstep(FLATTEN_INNER, FLATTEN_OUTER, d))
+                    };
+                    let li = (j - j0) * w + (i - i0);
+                    if wgt > best_w[li] + 1e-4 || ((wgt - best_w[li]).abs() <= 1e-4 && d < best_d[li]) {
+                        best_w[li] = wgt;
+                        best_d[li] = d;
+                        target[li] = a.y + (b.y - a.y) * t;
+                    }
+                }
+            }
+        }
+    }
 
     // Junctions and dead ends get a level pad at the node height, so the flat junction plate
-    // is never pierced by the sloped planes of the roads meeting there.
+    // is never pierced by the sloped surfaces of the roads meeting there.
     let pads: Vec<(Vec2, f32, f32)> = net
         .nodes
         .iter()
@@ -525,23 +928,9 @@ pub fn reshape_terrain(net: &RoadNetwork, hm: &mut Heightmap, dirty: &mut DirtyC
         for i in i0..=i1 {
             let p = vertex_pos(i, j);
             let idx = Heightmap::idx(i, j);
+            let li = (j - j0) * w + (i - i0);
             let base = hm.base[idx];
-            let mut best_w = 0.0;
-            let mut best_d = f32::MAX;
-            let mut target = base;
-            for (a, b) in &segs {
-                let (t, d) = closest_on_segment(p, a.xz(), b.xz());
-                if d >= FLATTEN_OUTER {
-                    continue;
-                }
-                let w = 1.0 - smoothstep(FLATTEN_INNER, FLATTEN_OUTER, d);
-                if w > best_w + 1e-4 || ((w - best_w).abs() <= 1e-4 && d < best_d) {
-                    best_w = w;
-                    best_d = d;
-                    target = a.y + (b.y - a.y) * t;
-                }
-            }
-            let mut h = base + (target - base) * best_w;
+            let mut h = base + (target[li] - base) * best_w[li];
             for &(c, ch, r) in &pads {
                 let w = 1.0 - smoothstep(r, r + 4.0, p.distance(c));
                 if w > 0.0 {
@@ -562,7 +951,7 @@ pub fn closest_on_segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
     (t, p.distance(a + ab * t))
 }
 
-/// Intersection of segments p1p2 and q1q2 strictly inside both. Returns (t on p, u on q).
+/// Intersection of segments p1p2 (half-open: its end excluded) and q1q2. Returns (t on p, u on q).
 fn intersect(p1: Vec2, p2: Vec2, q1: Vec2, q2: Vec2) -> Option<(f32, f32)> {
     let r = p2 - p1;
     let s = q2 - q1;
@@ -572,7 +961,7 @@ fn intersect(p1: Vec2, p2: Vec2, q1: Vec2, q2: Vec2) -> Option<(f32, f32)> {
     }
     let t = (q1 - p1).perp_dot(s) / denom;
     let u = (q1 - p1).perp_dot(r) / denom;
-    (t > 0.001 && t < 0.999 && u >= 0.0 && u <= 1.0).then_some((t, u))
+    (t >= 0.0 && t < 1.0 && (0.0..=1.0).contains(&u)).then_some((t, u))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -597,7 +986,7 @@ fn setup_road_assets(
 ) {
     use crate::terrain_material::texture;
     // One asphalt photo (Poly Haven, CC0) for every road surface; vertex colors scale it into
-    // concrete sidewalks, curbs and worn paint (see the color constants below).
+    // concrete sidewalks, curbs, bridges, portals and worn paint (see the color constants).
     let arm = images.add(texture("asphalt_02", "arm", 1024, false));
     let preview = |c: Color| StandardMaterial {
         base_color: c,
@@ -606,15 +995,15 @@ fn setup_road_assets(
         ..default()
     };
     let material = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(images.add(texture("asphalt_02", "diff", 2048, true))),
-            // AO / roughness / metal maps match Bevy's channel layout.
-            metallic_roughness_texture: Some(arm.clone()),
-            occlusion_texture: Some(arm),
-            perceptual_roughness: 1.0,
-            metallic: 1.0,
-            ..default()
-        });
+        base_color: Color::WHITE,
+        base_color_texture: Some(images.add(texture("asphalt_02", "diff", 2048, true))),
+        // AO / roughness / metal maps match Bevy's channel layout.
+        metallic_roughness_texture: Some(arm.clone()),
+        occlusion_texture: Some(arm),
+        perceptual_roughness: 1.0,
+        metallic: 1.0,
+        ..default()
+    });
     commands.insert_resource(RoadAssets {
         material: material.clone(),
         preview_ok: materials.add(preview(Color::srgba(0.35, 0.75, 1.0, 0.55))),
@@ -644,6 +1033,7 @@ fn sync_road_meshes(
     mut commands: Commands,
     mut net: ResMut<RoadNetwork>,
     assets: Res<RoadAssets>,
+    hm: Res<Heightmap>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     if net.dirty_segments.is_empty() && net.dirty_nodes.is_empty() {
@@ -657,7 +1047,7 @@ fn sync_road_meshes(
             commands.entity(e).despawn();
         }
         if net.segments.contains_key(&id) {
-            let mesh = segment_mesh(&net, id);
+            let mesh = segment_mesh(&net, id, &hm);
             let e = commands
                 .spawn((
                     Name::new("Road segment"),
@@ -706,19 +1096,20 @@ fn node_style(net: &RoadNetwork, id: NodeId) -> NodeStyle {
     match node.segments.len() {
         0 | 1 => NodeStyle::End,
         2 => {
-            let dirs: Vec<Vec2> = node
-                .segments
-                .iter()
-                .map(|s| {
-                    let seg = &net.segments[s];
-                    let other = if seg.a == id { seg.b } else { seg.a };
-                    (net.nodes[&other].pos - node.pos).normalize()
-                })
-                .collect();
-            if dirs[0].dot(dirs[1]) < -0.97 { NodeStyle::Straight } else { NodeStyle::Junction }
+            let d0 = net.leaving_dir(node.segments[0], id);
+            let d1 = net.leaving_dir(node.segments[1], id);
+            if d0.dot(d1) < -0.97 { NodeStyle::Straight } else { NodeStyle::Junction }
         }
         _ => NodeStyle::Junction,
     }
+}
+
+/// At a straight-through node: the common direction pointing into segment `seg`, so both
+/// segments end with the same cross-section and meet without a gap.
+fn through_dir(net: &RoadNetwork, node: NodeId, seg: SegId) -> Vec2 {
+    let n = &net.nodes[&node];
+    let other = n.segments.iter().copied().find(|&s| s != seg).unwrap_or(seg);
+    (net.leaving_dir(seg, node) - net.leaving_dir(other, node)).normalize_or(net.leaving_dir(seg, node))
 }
 
 // Linear multipliers of the asphalt texture (its mean albedo is about 0.1): asphalt stays as it
@@ -726,7 +1117,9 @@ fn node_style(net: &RoadNetwork, id: NodeId) -> NodeStyle {
 const ASPHALT: [f32; 3] = [0.85, 0.85, 0.85];
 const SIDEWALK: [f32; 3] = [3.6, 3.45, 3.25];
 const CURB: [f32; 3] = [2.8, 2.75, 2.7];
+const CONCRETE: [f32; 3] = [3.1, 3.0, 2.85];
 const MARKING: [f32; 3] = [7.5, 7.3, 6.6];
+const DARK: [f32; 3] = [0.0, 0.0, 0.0];
 
 #[derive(Default)]
 struct MeshBuilder {
@@ -747,14 +1140,21 @@ impl MeshBuilder {
         };
         let n = n.normalize_or(Vec3::Y);
         let col = [color[0], color[1], color[2], 1.0];
+        // World-space mapping, 7 × 7 m per repeat and turned off the world axes so the photo's
+        // cracks don't line up into a visible grid along straight roads. Walls use the
+        // horizontal axis along them and the height.
+        let (sin, cos) = 0.47f32.sin_cos();
+        let vertical = n.y.abs() < 0.5;
         for p in [a, b, c] {
             self.positions.push(p.to_array());
             self.normals.push(n.to_array());
             self.colors.push(col);
-            // World-space mapping, 7 × 7 m per repeat and turned off the world axes so the
-            // photo's cracks don't line up into a visible grid along straight roads.
-            let (sin, cos) = 0.47f32.sin_cos();
-            self.uvs.push([(p.x * cos - p.z * sin) / 7.0, (p.x * sin + p.z * cos) / 7.0]);
+            let uv = if vertical {
+                [(p.x * n.z - p.z * n.x) / 7.0, p.y / 7.0]
+            } else {
+                [(p.x * cos - p.z * sin) / 7.0, (p.x * sin + p.z * cos) / 7.0]
+            };
+            self.uvs.push(uv);
         }
     }
 
@@ -775,138 +1175,268 @@ impl MeshBuilder {
     }
 
     fn build(self) -> Mesh {
-        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
-        mesh
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
     }
 }
 
-fn segment_mesh(net: &RoadNetwork, id: SegId) -> Mesh {
+/// A road centreline prepared for meshing: distance along, position and sideways direction
+/// at every station (the side vectors are averaged at bends so pieces join without gaps).
+struct Centerline {
+    s: Vec<f32>,
+    p: Vec<Vec3>,
+    side: Vec<Vec3>,
+}
+
+impl Centerline {
+    /// `fwd_a` / `fwd_b`: the forward direction to use at the ends instead of the end pieces.
+    fn new(path: &[Vec3], fwd_a: Option<Vec2>, fwd_b: Option<Vec2>) -> Self {
+        let n = path.len();
+        let s = cumulative(&path.iter().map(|p| p.xz()).collect::<Vec<_>>());
+        let side = (0..n)
+            .map(|i| {
+                let d = if i == 0 {
+                    fwd_a.unwrap_or((path[1] - path[0]).xz())
+                } else if i == n - 1 {
+                    fwd_b.unwrap_or((path[n - 1] - path[n - 2]).xz())
+                } else {
+                    (path[i + 1] - path[i - 1]).xz()
+                };
+                let d = d.normalize_or(Vec2::X);
+                Vec3::new(-d.y, 0.0, d.x)
+            })
+            .collect();
+        Self { s, p: path.to_vec(), side }
+    }
+
+    fn len(&self) -> f32 {
+        *self.s.last().unwrap()
+    }
+
+    /// Position and sideways direction at distance `s` along.
+    fn at(&self, s: f32) -> (Vec3, Vec3) {
+        let s = s.clamp(0.0, self.len());
+        let k = self.s.partition_point(|&x| x <= s).saturating_sub(1).min(self.p.len() - 2);
+        let t = ((s - self.s[k]) / (self.s[k + 1] - self.s[k]).max(1e-6)).clamp(0.0, 1.0);
+        (self.p[k].lerp(self.p[k + 1], t), self.side[k].lerp(self.side[k + 1], t).normalize_or(self.side[k]))
+    }
+
+    fn forward(side: Vec3) -> Vec3 {
+        Vec3::new(side.z, 0.0, -side.x)
+    }
+
+    /// Both ends and every station strictly between.
+    fn cuts(&self, s0: f32, s1: f32) -> Vec<f32> {
+        let mut v = vec![s0];
+        v.extend(self.s.iter().copied().filter(|&x| x > s0 + 0.05 && x < s1 - 0.05));
+        v.push(s1);
+        v
+    }
+
+    /// A horizontal band between side offsets `o0..o1`, `y` above the road surface.
+    #[allow(clippy::too_many_arguments)]
+    fn band(&self, m: &mut MeshBuilder, s0: f32, s1: f32, o0: f32, o1: f32, y: f32, color: [f32; 3], up: bool) {
+        if s1 - s0 < 0.01 {
+            return;
+        }
+        let lift = Vec3::Y * y;
+        let facing = if up { Vec3::Y } else { Vec3::NEG_Y };
+        for w in self.cuts(s0, s1).windows(2) {
+            let (pa, sa) = self.at(w[0]);
+            let (pb, sb) = self.at(w[1]);
+            m.quad(pa + sa * o0 + lift, pb + sb * o0 + lift, pb + sb * o1 + lift, pa + sa * o1 + lift, color, facing);
+        }
+    }
+
+    /// A vertical wall at side offset `off` from `y0` to `y1`, facing `outward` × side.
+    #[allow(clippy::too_many_arguments)]
+    fn wall(&self, m: &mut MeshBuilder, s0: f32, s1: f32, off: f32, y0: f32, y1: f32, color: [f32; 3], outward: f32) {
+        if s1 - s0 < 0.01 {
+            return;
+        }
+        for w in self.cuts(s0, s1).windows(2) {
+            let (pa, sa) = self.at(w[0]);
+            let (pb, sb) = self.at(w[1]);
+            m.quad(
+                pa + sa * off + Vec3::Y * y0,
+                pb + sb * off + Vec3::Y * y0,
+                pb + sb * off + Vec3::Y * y1,
+                pa + sa * off + Vec3::Y * y1,
+                color,
+                (sa + sb) * outward,
+            );
+        }
+    }
+
+    /// A wall across the road at distance `s`, from offset `o0` to `o1`, facing `dir` × forward.
+    #[allow(clippy::too_many_arguments)]
+    fn cross_wall(&self, m: &mut MeshBuilder, s: f32, o0: f32, o1: f32, y0: f32, y1: f32, color: [f32; 3], dir: f32) {
+        let (p, side) = self.at(s);
+        let at = |o: f32, y: f32| p + side * o + Vec3::Y * y;
+        m.quad(at(o0, y0), at(o1, y0), at(o1, y1), at(o0, y1), color, Self::forward(side) * dir);
+    }
+}
+
+/// Runs of equal span along a segment: (span, start, end) in metres along.
+fn span_runs(c: &Centerline, spans: &[Span]) -> Vec<(Span, f32, f32)> {
+    let mut runs: Vec<(Span, f32, f32)> = Vec::new();
+    for (k, &span) in spans.iter().enumerate() {
+        match runs.last_mut() {
+            Some(last) if last.0 == span => last.2 = c.s[k + 1],
+            _ => runs.push((span, c.s[k], c.s[k + 1])),
+        }
+    }
+    runs
+}
+
+fn segment_mesh(net: &RoadNetwork, id: SegId, hm: &Heightmap) -> Mesh {
     let seg = &net.segments[&id];
-    let (a, b) = net.segment_ends(id);
     let style_a = node_style(net, seg.a);
     let style_b = node_style(net, seg.b);
+    let fwd_a = (style_a == NodeStyle::Straight).then(|| through_dir(net, seg.a, id));
+    let fwd_b = (style_b == NodeStyle::Straight).then(|| -through_dir(net, seg.b, id));
+    let c = Centerline::new(&seg.path, fwd_a, fwd_b);
+    let len = c.len();
     let trim = |s: NodeStyle| if s == NodeStyle::Junction { JUNCTION_TRIM } else { 0.0 };
+    let (ta, tb) = (trim(style_a), trim(style_b));
+    let runs = span_runs(&c, &seg.spans);
     let mut m = MeshBuilder::default();
-    road_strip(&mut m, a, b, trim(style_a), trim(style_b), true);
-    // Zebra crossings on the approaches to junctions.
-    let len = a.xz().distance(b.xz());
-    if len > JUNCTION_TRIM * 2.0 + 6.0 {
-        for (s, from, to) in [(style_a, a, b), (style_b, b, a)] {
-            if s == NodeStyle::Junction {
-                zebra(&mut m, from, to, JUNCTION_TRIM + 0.6);
+
+    for &(span, r0, r1) in &runs {
+        if span == Span::Tunnel {
+            if r0 > 0.0 {
+                portal(&mut m, &c, r0, -1.0, hm);
             }
+            if r1 < len {
+                portal(&mut m, &c, r1, 1.0, hm);
+            }
+            continue;
+        }
+        // Carriageway.
+        c.band(&mut m, r0, r1, -ASPHALT_HALF, ASPHALT_HALF, ASPHALT_Y, ASPHALT, true);
+        // Sidewalks with curbs on both sides, stopping short of junction plates.
+        let (w0, w1) = (r0.max(ta), r1.min(len - tb));
+        if w1 - w0 > 0.5 {
+            for sgn in [-1.0f32, 1.0] {
+                let (inner, outer) = (ASPHALT_HALF * sgn, HALF_WIDTH * sgn);
+                c.band(&mut m, w0, w1, inner.min(outer), inner.max(outer), SIDEWALK_Y, SIDEWALK, true);
+                c.wall(&mut m, w0, w1, inner, ASPHALT_Y, SIDEWALK_Y, CURB, -sgn);
+                if span == Span::Ground {
+                    // Skirt down into the ground, hides seams on slopes.
+                    c.wall(&mut m, w0, w1, outer, -1.2, SIDEWALK_Y, CURB, sgn);
+                }
+                if ta > 0.0 && (w0 - ta).abs() < 1e-3 {
+                    c.cross_wall(&mut m, w0, inner, outer, ASPHALT_Y, SIDEWALK_Y, CURB, -1.0);
+                }
+                if tb > 0.0 && (w1 - (len - tb)).abs() < 1e-3 {
+                    c.cross_wall(&mut m, w1, inner, outer, ASPHALT_Y, SIDEWALK_Y, CURB, 1.0);
+                }
+            }
+        }
+        if span == Span::Bridge {
+            bridge(&mut m, &c, r0, r1, hm);
+        }
+    }
+
+    // Dashed centre line (not inside tunnels).
+    let in_tunnel = |s0: f32, s1: f32| runs.iter().any(|&(sp, r0, r1)| sp == Span::Tunnel && s1 > r0 && s0 < r1);
+    let (start, end) = (ta + 2.5, len - tb - 2.5);
+    let mut t = start;
+    while t + 3.0 <= end {
+        if !in_tunnel(t, t + 3.0) {
+            c.band(&mut m, t, t + 3.0, -0.09, 0.09, MARK_Y, MARKING, true);
+        }
+        t += 6.0;
+    }
+    // Zebra crossings on the approaches to junctions.
+    if len > ta + tb + 6.0 {
+        let stripes = 6;
+        let w = ASPHALT_HALF * 2.0 / (stripes as f32 * 2.0 - 1.0);
+        let mut zebra = |s0: f32| {
+            for k in 0..stripes {
+                let o0 = -ASPHALT_HALF + k as f32 * 2.0 * w;
+                c.band(&mut m, s0, s0 + 2.2, o0, o0 + w, MARK_Y, MARKING, true);
+            }
+        };
+        if ta > 0.0 {
+            zebra(ta + 0.6);
+        }
+        if tb > 0.0 {
+            zebra(len - tb - 2.8);
         }
     }
     m.build()
 }
 
-/// Road cross-section between a and b. Sidewalks are trimmed by `trim_a`/`trim_b` at each end;
-/// the asphalt always runs the full length so junctions have no gaps.
-fn road_strip(m: &mut MeshBuilder, a: Vec3, b: Vec3, trim_a: f32, trim_b: f32, markings: bool) {
-    let len = a.xz().distance(b.xz());
-    if len < 0.01 {
-        return;
+/// Tunnel mouth at `s`: a concrete headwall across the cutting with a dark opening.
+/// `out` is +1 if the outside is towards larger `s`, −1 otherwise.
+fn portal(m: &mut MeshBuilder, c: &Centerline, s: f32, out: f32, hm: &Heightmap) {
+    let (p, side) = c.at(s);
+    let fwd = Centerline::forward(side) * out; // points out of the tunnel
+    // As high as the natural slope at the mouth; the mountain rises behind it.
+    let top = (hm.base_at(p.xz()) - p.y).clamp(7.5, 16.0);
+    let half = FLATTEN_INNER + 2.0;
+    let at = |o: f32, y: f32| p + side * o + Vec3::Y * y;
+    m.quad(at(-half, -1.5), at(half, -1.5), at(half, top), at(-half, top), CONCRETE, fwd);
+    let back = -fwd * 2.0;
+    m.quad(at(-half, top), at(half, top), at(half, top) + back, at(-half, top) + back, CONCRETE, Vec3::Y);
+    for o in [-half, half] {
+        m.quad(at(o, -1.5), at(o, top), at(o, top) + back, at(o, -1.5) + back, CONCRETE, side * o.signum());
     }
-    let dir = (b - a) / len; // includes slope
-    let flat = Vec2::new(dir.x, dir.z).normalize();
-    let side = Vec3::new(-flat.y, 0.0, flat.x);
-    let up = Vec3::Y;
-    let at = |t: f32, off: f32, y: f32| a + dir * t + side * off + up * y;
-
-    // Asphalt.
-    m.quad(
-        at(0.0, -ASPHALT_HALF, ASPHALT_Y),
-        at(len, -ASPHALT_HALF, ASPHALT_Y),
-        at(len, ASPHALT_HALF, ASPHALT_Y),
-        at(0.0, ASPHALT_HALF, ASPHALT_Y),
-        ASPHALT,
-        up,
-    );
-
-    // Sidewalks with curbs on both sides.
-    let (t0, t1) = (trim_a, len - trim_b);
-    if t1 - t0 > 0.5 {
-        for s in [-1.0f32, 1.0] {
-            let inner = ASPHALT_HALF * s;
-            let outer = HALF_WIDTH * s;
-            m.quad(
-                at(t0, inner, SIDEWALK_Y),
-                at(t1, inner, SIDEWALK_Y),
-                at(t1, outer, SIDEWALK_Y),
-                at(t0, outer, SIDEWALK_Y),
-                SIDEWALK,
-                up,
-            );
-            // Curb face towards the road.
-            m.quad(
-                at(t0, inner, ASPHALT_Y),
-                at(t1, inner, ASPHALT_Y),
-                at(t1, inner, SIDEWALK_Y),
-                at(t0, inner, SIDEWALK_Y),
-                CURB,
-                -side * s,
-            );
-            // Outer skirt down into the ground, hides seams on slopes.
-            m.quad(
-                at(t0, outer, -1.2),
-                at(t1, outer, -1.2),
-                at(t1, outer, SIDEWALK_Y),
-                at(t0, outer, SIDEWALK_Y),
-                CURB,
-                side * s,
-            );
-            // End caps of the sidewalk at junctions.
-            for (t, face) in [(t0, -dir), (t1, dir)] {
-                if (t == t0 && trim_a > 0.0) || (t == t1 && trim_b > 0.0) {
-                    m.quad(
-                        at(t, inner, ASPHALT_Y),
-                        at(t, outer, ASPHALT_Y),
-                        at(t, outer, SIDEWALK_Y),
-                        at(t, inner, SIDEWALK_Y),
-                        CURB,
-                        face,
-                    );
-                }
-            }
-        }
-    }
-
-    // Dashed center line.
-    if markings {
-        let start = trim_a + 2.5;
-        let end = len - trim_b - 2.5;
-        let (dash, gap) = (3.0, 3.0);
-        let mut t = start;
-        while t + dash <= end {
-            m.quad(
-                at(t, -0.09, MARK_Y),
-                at(t + dash, -0.09, MARK_Y),
-                at(t + dash, 0.09, MARK_Y),
-                at(t, 0.09, MARK_Y),
-                MARKING,
-                up,
-            );
-            t += dash + gap;
-        }
+    // The opening, and a ring framing it.
+    let o = ASPHALT_HALF + 0.9;
+    let lift = fwd * 0.04;
+    m.quad(at(-o, ASPHALT_Y) + lift, at(o, ASPHALT_Y) + lift, at(o, 6.2) + lift, at(-o, 6.2) + lift, DARK, fwd);
+    let ring = fwd * 0.4;
+    m.quad(at(-o - 0.6, 6.2) + ring, at(o + 0.6, 6.2) + ring, at(o + 0.6, 6.8) + ring, at(-o - 0.6, 6.8) + ring, CURB, fwd);
+    for x in [-o - 0.6, o] {
+        m.quad(at(x, 0.0) + ring, at(x + 0.6, 0.0) + ring, at(x + 0.6, 6.2) + ring, at(x, 6.2) + ring, CURB, fwd);
     }
 }
 
-fn zebra(m: &mut MeshBuilder, from: Vec3, to: Vec3, at_dist: f32) {
-    let len = from.xz().distance(to.xz());
-    let dir = (to - from) / len;
-    let flat = Vec2::new(dir.x, dir.z).normalize();
-    let side = Vec3::new(-flat.y, 0.0, flat.x);
-    let stripes = 6;
-    let w = ASPHALT_HALF * 2.0 / (stripes as f32 * 2.0 - 1.0);
-    for k in 0..stripes {
-        let o0 = -ASPHALT_HALF + k as f32 * 2.0 * w;
-        let o1 = o0 + w;
-        let p = |t: f32, o: f32| from + dir * t + side * o + Vec3::Y * MARK_Y;
-        m.quad(p(at_dist, o0), p(at_dist + 2.2, o0), p(at_dist + 2.2, o1), p(at_dist, o1), MARKING, Vec3::Y);
+/// Deck edges, parapets, underside, piers and abutments of a bridge between `r0` and `r1`.
+fn bridge(m: &mut MeshBuilder, c: &Centerline, r0: f32, r1: f32, hm: &Heightmap) {
+    let edge = HALF_WIDTH + 0.3;
+    let top = SIDEWALK_Y + 1.0;
+    c.band(m, r0, r1, -edge, edge, -1.2, CONCRETE, false);
+    for sgn in [-1.0f32, 1.0] {
+        c.wall(m, r0, r1, edge * sgn, -1.2, top, CONCRETE, sgn);
+        c.wall(m, r0, r1, HALF_WIDTH * sgn, SIDEWALK_Y, top, CONCRETE, -sgn);
+        let (a, b) = (HALF_WIDTH * sgn, edge * sgn);
+        c.band(m, r0, r1, a.min(b), a.max(b), top, CURB, true);
+    }
+    // Piers.
+    let length = r1 - r0;
+    if length > 30.0 {
+        let count = (length / PIER_SPACING).round().max(2.0) as usize;
+        for k in 1..count {
+            let (p, side) = c.at(r0 + length * k as f32 / count as f32);
+            let fwd = Centerline::forward(side);
+            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(a, b)| p + side * 3.0 * a + fwd * 0.8 * b);
+            let bottom = corners.iter().map(|q| hm.height_at(q.xz())).fold(f32::MAX, f32::min) - 0.5;
+            let top = p.y - 1.2;
+            for i in 0..4 {
+                let (q0, q1) = (corners[i], corners[(i + 1) % 4]);
+                let out = (q0 + q1) * 0.5 - p;
+                m.quad(
+                    Vec3::new(q0.x, bottom, q0.z),
+                    Vec3::new(q1.x, bottom, q1.z),
+                    Vec3::new(q1.x, top, q1.z),
+                    Vec3::new(q0.x, top, q0.z),
+                    CONCRETE,
+                    Vec3::new(out.x, 0.0, out.z),
+                );
+            }
+        }
+    }
+    // Abutments: walls from the deck down into the embankment at both ends.
+    for (s, dir) in [(r0, 1.0), (r1, -1.0)] {
+        let (p, _) = c.at(s);
+        let depth = (p.y - hm.height_at(p.xz()) + 2.0).max(1.5);
+        c.cross_wall(m, s, -edge, edge, -depth, top, CONCRETE, dir);
     }
 }
 
@@ -927,27 +1457,40 @@ fn node_mesh(net: &RoadNetwork, id: NodeId) -> Option<Mesh> {
     Some(m.build())
 }
 
+/// Height at which the preview and outlines of a planned road are drawn: on the road, or on
+/// the ground above a tunnel.
+pub fn preview_height(plan: &RoadPlan, i: usize, hm: &Heightmap) -> f32 {
+    let p = plan.path[i];
+    let span_before = if i > 0 { plan.spans[i - 1] } else { Span::Ground };
+    let span_after = plan.spans.get(i).copied().unwrap_or(Span::Ground);
+    if span_before == Span::Tunnel || span_after == Span::Tunnel {
+        p.y.max(hm.height_at(p.xz()))
+    } else {
+        p.y
+    }
+}
+
+/// Colour of a planned piece in the preview (multiplied with the preview material).
+pub fn span_tint(span: Span) -> [f32; 3] {
+    match span {
+        Span::Ground => [1.0, 1.0, 1.0],
+        Span::Tunnel => [0.75, 0.45, 1.0],
+        Span::Bridge => [1.0, 0.85, 0.35],
+    }
+}
+
 /// Mesh for the translucent preview of a planned road.
-pub fn preview_mesh(plan: &RoadPlan) -> Mesh {
+pub fn preview_mesh(plan: &RoadPlan, hm: &Heightmap) -> Mesh {
     let mut m = MeshBuilder::default();
-    for w in plan.points.windows(2) {
-        let (a, b) = (w[0].world(), w[1].world());
-        let len = a.xz().distance(b.xz());
-        if len < 0.01 {
-            continue;
-        }
-        let dir = (b - a) / len;
-        let flat = Vec2::new(dir.x, dir.z).normalize();
-        let side = Vec3::new(-flat.y, 0.0, flat.x);
-        let y = Vec3::Y * 0.5;
-        m.quad(
-            a - side * HALF_WIDTH + y,
-            b - side * HALF_WIDTH + y,
-            b + side * HALF_WIDTH + y,
-            a + side * HALF_WIDTH + y,
-            [1.0, 1.0, 1.0],
-            Vec3::Y,
-        );
+    if plan.path.len() < 2 {
+        return m.build();
+    }
+    let lifted: Vec<Vec3> = (0..plan.path.len())
+        .map(|i| plan.path[i].with_y(preview_height(plan, i, hm) + 0.5))
+        .collect();
+    let c = Centerline::new(&lifted, None, None);
+    for (span, r0, r1) in span_runs(&c, &plan.spans) {
+        c.band(&mut m, r0, r1, -HALF_WIDTH, HALF_WIDTH, 0.0, span_tint(span), true);
     }
     m.build()
 }
