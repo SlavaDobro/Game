@@ -62,6 +62,7 @@ const DEMO_ROADS: &[((f32, f32), (f32, f32), RouteMode)] = &[
 fn demo_script(
     mut frame: Local<u32>,
     mut portals: Local<Vec<(Vec3, Vec3)>>,
+    mut abutments: Local<Vec<(Vec3, Vec3)>>,
     mut net: ResMut<RoadNetwork>,
     mut heightmap: ResMut<Heightmap>,
     mut dirty: ResMut<DirtyChunks>,
@@ -106,6 +107,9 @@ fn demo_script(
                             let p = plan.path[i + 1];
                             if w[0] == Span::Ground && w[1] == Span::Tunnel {
                                 portals.push((p, (plan.path[i] - p).normalize()));
+                            }
+                            if w[0] == Span::Ground && w[1] == Span::Bridge {
+                                abutments.push((p, (plan.path[i] - p).normalize()));
                             }
                             if w[0] == Span::Tunnel && w[1] == Span::Ground {
                                 portals.push((p, (plan.path[i + 2] - p).normalize()));
@@ -177,7 +181,20 @@ fn demo_script(
             }
         }
         545 => shot(&mut commands, "13-tunnel-portal-2"),
+        // Close-ups where the road meets the ground: bridge end, dead end, junction.
         550 => {
+            if let Some(&(p, out)) = abutments.first() {
+                cam.snap_to(p, out.x.atan2(out.z) + 0.5, 0.5, 40.0);
+            }
+        }
+        580 => shot(&mut commands, "14-bridge-end"),
+        585 => cam.snap_to(ground(&heightmap, -120.0, 40.0), 1.2, 0.5, 35.0),
+        615 => shot(&mut commands, "15-dead-end"),
+        620 => cam.snap_to(ground(&heightmap, 66.0, -64.0), 2.0, 0.55, 45.0),
+        650 => shot(&mut commands, "16-junction"),
+        655 => cam.snap_to(ground(&heightmap, 150.0, 130.0), 0.4, 0.6, 50.0),
+        685 => shot(&mut commands, "17-junction-2"),
+        690 => {
             exit.write(AppExit::Success);
         }
         _ => {}

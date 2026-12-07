@@ -31,6 +31,20 @@ const BRIDGE_CLEARANCE: f32 = 3.0;
 pub const SEPARATION: f32 = 7.0;
 /// How far from the centreline water forces a bridge.
 const WATER_CHECK: f32 = 7.0;
+/// A road on the ground stays this much above any water within [`FLOOD_RADIUS`], or its cutting
+/// would fill up with water.
+const FLOOD_MARGIN: f32 = 0.6;
+const FLOOD_RADIUS: f32 = 24.0;
+/// Roads run nearly level for this far into a junction or a dead end (a landing), so the
+/// junction plate sits flush with every road meeting there.
+pub const LANDING: f32 = 10.0;
+const LANDING_GRADE: f32 = 0.01;
+
+/// Most a road can climb between two points `ds` apart along it (landings at both ends).
+fn max_rise(ds: f32) -> f32 {
+    let landing = (2.0 * LANDING).min(ds);
+    LANDING_GRADE * landing + MAX_GRADE * (ds - landing)
+}
 
 /// Construction prices (also the optimiser's costs), per metre unless noted.
 pub const PRICE_ROAD: f32 = 15.0;
@@ -313,7 +327,7 @@ pub fn profile(
     let total = s[n - 1];
     if let [Some(a), Some(b)] = ends {
         let need = (b - a).abs() / total.max(1e-3);
-        if need > MAX_GRADE {
+        if (b - a).abs() > max_rise(total) {
             return Err(format!(
                 "Слишком круто: перепад {:.0} м на {:.0} м, уклон {:.0}% (не больше {:.0}%). Попробуйте объезд (Tab)",
                 (b - a).abs(),
@@ -329,6 +343,7 @@ pub fn profile(
     let mut wet = vec![false; n];
     let mut surface = vec![f32::MIN; n];
     let mut weight = vec![0.0f32; n];
+    let mut flood = vec![f32::MIN; n];
     for i in 0..n {
         let p = xz[i];
         ground[i] = hm.height_at(p);
@@ -338,6 +353,15 @@ pub fn profile(
             if water.is_wet(q) {
                 wet[i] = true;
                 surface[i] = surface[i].max(hm.height_at(q) + water.depth_at(q));
+            }
+        }
+        // Highest water surface around the station.
+        for r in [0.0, FLOOD_RADIUS * 0.5, FLOOD_RADIUS] {
+            for k in 0..if r == 0.0 { 1 } else { 8 } {
+                let q = p + Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4) * r;
+                if water.is_wet(q) {
+                    flood[i] = flood[i].max(hm.height_at(q) + water.depth_at(q));
+                }
             }
         }
         let prev = if i > 0 { s[i] - s[i - 1] } else { 0.0 };
@@ -380,7 +404,7 @@ pub fn profile(
         let w = weight[i].max(0.5);
         match span {
             Span::Ground => {
-                if wet[i] || d > MAX_FILL || d < -MAX_CUT {
+                if wet[i] || d > MAX_FILL || d < -MAX_CUT || y < flood[i] + FLOOD_MARGIN {
                     f32::INFINITY
                 } else {
                     w * (PRICE_ROAD + PRICE_EARTH * d * d)
@@ -408,6 +432,11 @@ pub fn profile(
         }
     };
 
+    // Landings: near the ends and where the road may form a junction it runs almost level.
+    let mut marks: Vec<f32> = vec![0.0, total];
+    marks.extend((0..n).filter(|&i| pins[i].is_some_and(|p| p.junction)).map(|i| s[i]));
+    let landing: Vec<bool> = (0..n).map(|i| marks.iter().any(|m| (s[i] - m).abs() < LANDING)).collect();
+
     // Dynamic programming over (station, level, span).
     let width = levels * 3;
     let mut cur = vec![f32::INFINITY; width];
@@ -418,7 +447,8 @@ pub fn profile(
     let mut next = vec![f32::INFINITY; width];
     for i in 1..n {
         let ds = s[i] - s[i - 1];
-        let kmax = ((MAX_GRADE * ds / DY + 1e-3).floor() as i32).clamp(0, 8);
+        let grade = if landing[i] && landing[i - 1] { LANDING_GRADE } else { MAX_GRADE };
+        let kmax = ((grade * ds / DY + 1e-3).floor() as i32).clamp(0, 8);
         // Levels reachable at all from the previous station.
         let (mut kmin_prev, mut kmax_prev) = (usize::MAX, 0);
         for k in 0..levels {
@@ -490,9 +520,9 @@ pub fn profile(
     let mut fixed: Vec<(f32, f32)> = Vec::new();
     for i in 0..n {
         let h = if i == 0 {
-            ends[0]
+            Some(ends[0].unwrap_or(heights[0]))
         } else if i == n - 1 {
-            ends[1]
+            Some(ends[1].unwrap_or(heights[n - 1]))
         } else {
             pins[i].filter(|p| p.junction && stations[i] == Span::Ground).map(|p| p.height)
         };
@@ -513,7 +543,8 @@ pub fn profile(
         }
         for i in 0..n {
             for &(sf, h) in &fixed {
-                let reach = MAX_GRADE * (s[i] - sf).abs();
+                let ds = (s[i] - sf).abs();
+                let reach = LANDING_GRADE * ds.min(LANDING) + MAX_GRADE * (ds - LANDING).max(0.0);
                 heights[i] = heights[i].clamp(h - reach, h + reach);
             }
         }

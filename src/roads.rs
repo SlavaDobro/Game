@@ -843,6 +843,11 @@ pub fn reshape_terrain(net: &RoadNetwork, hm: &mut Heightmap, dirty: &mut DirtyC
     let mut best_w = vec![0.0f32; cells];
     let mut best_d = vec![f32::MAX; cells];
     let mut target = vec![0.0f32; cells];
+    // Highest the ground may reach at each vertex: just under every road surface and plate
+    // above it, so the terrain mesh (which interpolates between 4 m vertices) never pokes
+    // through asphalt, even where two roads or a sloped plate overlap.
+    let mut limit = vec![f32::MAX; cells];
+    let clamp_reach = HALF_WIDTH + CELL * 1.5;
 
     // Every ground piece raises or lowers the cells around it. Where a piece runs into a tunnel
     // or onto a bridge its influence stops within a few metres (the portal or the abutment),
@@ -854,10 +859,16 @@ pub fn reshape_terrain(net: &RoadNetwork, hm: &mut Heightmap, dirty: &mut DirtyC
         }
         let n = seg.path.len();
         for k in 0..n - 1 {
-            if seg.spans[k] != Span::Ground {
+            if seg.spans[k] == Span::Tunnel {
                 continue;
             }
             let (a, b) = (seg.path[k], seg.path[k + 1]);
+            if seg.spans[k] == Span::Bridge {
+                // Only keep the ground below the deck.
+                clamp_piece(a, b, -BRIDGE_UNDERSIDE - 0.2, clamp_reach, (i0, j0, i1, j1), w, &mut limit);
+                continue;
+            }
+            clamp_piece(a, b, -BELOW_ROAD, clamp_reach, (i0, j0, i1, j1), w, &mut limit);
             let open_a = k > 0 && seg.spans[k - 1] != Span::Ground;
             let open_b = k + 1 < n - 1 && seg.spans[k + 1] != Span::Ground;
             let plo = a.xz().min(b.xz()) - Vec2::splat(FLATTEN_OUTER);
@@ -899,28 +910,29 @@ pub fn reshape_terrain(net: &RoadNetwork, hm: &mut Heightmap, dirty: &mut DirtyC
                     if wgt > best_w[li] + 1e-4 || ((wgt - best_w[li]).abs() <= 1e-4 && d < best_d[li]) {
                         best_w[li] = wgt;
                         best_d[li] = d;
-                        target[li] = a.y + (b.y - a.y) * t;
+                        target[li] = a.y + (b.y - a.y) * t - BELOW_ROAD;
                     }
                 }
             }
         }
     }
 
-    // Junctions and dead ends get a level pad at the node height, so the flat junction plate
-    // is never pierced by the sloped surfaces of the roads meeting there.
-    let pads: Vec<(Vec2, f32, f32)> = net
+    // Junctions and dead ends get a pad on the plane of their plate (see [`node_plane`]).
+    let pads: Vec<(Vec3, Vec2, f32)> = net
         .nodes
         .iter()
-        .filter_map(|(&id, n)| {
+        .filter(|(_, n)| {
+            let r = JUNCTION_RADIUS + 6.0;
+            n.pos.x + r >= min.x && n.pos.x - r <= max.x && n.pos.y + r >= min.y && n.pos.y - r <= max.y
+        })
+        .filter_map(|(&id, _)| {
             let r = match node_style(net, id) {
                 NodeStyle::Junction => JUNCTION_RADIUS + 1.0,
                 NodeStyle::End => HALF_WIDTH + 1.0,
                 NodeStyle::Straight => return None,
             };
-            Some((n.pos, n.height, r))
-        })
-        .filter(|(p, _, r)| {
-            p.x + r + 4.0 >= min.x && p.x - r - 4.0 <= max.x && p.y + r + 4.0 >= min.y && p.y - r - 4.0 <= max.y
+            let (c, grad) = node_plane(net, id);
+            Some((c, grad, r))
         })
         .collect();
 
@@ -931,16 +943,84 @@ pub fn reshape_terrain(net: &RoadNetwork, hm: &mut Heightmap, dirty: &mut DirtyC
             let li = (j - j0) * w + (i - i0);
             let base = hm.base[idx];
             let mut h = base + (target[li] - base) * best_w[li];
-            for &(c, ch, r) in &pads {
-                let w = 1.0 - smoothstep(r, r + 4.0, p.distance(c));
+            for &(c, grad, r) in &pads {
+                let dist = p.distance(c.xz());
+                let w = 1.0 - smoothstep(r, r + 4.0, dist);
                 if w > 0.0 {
-                    h += (ch - h) * w;
+                    let plane = c.y + grad.dot(p - c.xz()) - BELOW_ROAD;
+                    h += (plane - h) * w;
+                    if dist < r + CELL * 1.5 {
+                        h = h.min(plane);
+                    }
                 }
             }
-            hm.height[idx] = h;
+            hm.height[idx] = h.min(limit[li]);
         }
     }
     dirty.mark_vertices(i0, j0, i1, j1);
+}
+
+/// How far the ground is kept under the road surface (the skirts hide the step at the edge).
+const BELOW_ROAD: f32 = 0.12;
+/// Depth of a bridge deck's underside below the road.
+const BRIDGE_UNDERSIDE: f32 = 1.2;
+
+/// Lowers `limit` to the height of piece `ab` plus `offset` for the vertices beside it.
+fn clamp_piece(a: Vec3, b: Vec3, offset: f32, reach: f32, (i0, j0, i1, j1): (usize, usize, usize, usize), w: usize, limit: &mut [f32]) {
+    let lo = to_grid(a.xz().min(b.xz()) - Vec2::splat(reach)).floor().max(Vec2::new(i0 as f32, j0 as f32));
+    let hi = to_grid(a.xz().max(b.xz()) + Vec2::splat(reach)).ceil().min(Vec2::new(i1 as f32, j1 as f32));
+    if lo.x > hi.x || lo.y > hi.y {
+        return;
+    }
+    for j in lo.y as usize..=hi.y as usize {
+        for i in lo.x as usize..=hi.x as usize {
+            let p = vertex_pos(i, j);
+            let (t, d) = closest_on_segment(p, a.xz(), b.xz());
+            if d < reach {
+                let li = (j - j0) * w + (i - i0);
+                limit[li] = limit[li].min(a.y + (b.y - a.y) * t + offset);
+            }
+        }
+    }
+}
+
+/// The plane of a junction or dead-end plate: centre on the node and a slope fitted to the
+/// roads meeting there, so the plate lies on all of them instead of floating or sinking.
+pub fn node_plane(net: &RoadNetwork, id: NodeId) -> (Vec3, Vec2) {
+    let c = net.node_world(id);
+    let mut a = [[0.0f32; 2]; 2];
+    let mut rhs = Vec2::ZERO;
+    for &sid in &net.nodes[&id].segments {
+        let seg = &net.segments[&sid];
+        let pts: Vec<Vec3> = if seg.a == id { seg.path.clone() } else { seg.path.iter().rev().copied().collect() };
+        let reach = (seg.length() * 0.5).min(JUNCTION_RADIUS);
+        let mut walked = 0.0;
+        let mut q = *pts.last().unwrap();
+        for w in pts.windows(2) {
+            let l = w[0].xz().distance(w[1].xz());
+            if walked + l >= reach {
+                q = w[0].lerp(w[1], ((reach - walked) / l.max(1e-6)).clamp(0.0, 1.0));
+                break;
+            }
+            walked += l;
+        }
+        let d = q.xz() - c.xz();
+        let dh = q.y - c.y;
+        a[0][0] += d.x * d.x;
+        a[0][1] += d.x * d.y;
+        a[1][1] += d.y * d.y;
+        rhs += d * dh;
+    }
+    // A little damping keeps the sideways tilt of a single road (a dead end) at zero.
+    let lambda = 2.0;
+    let (m00, m01, m11) = (a[0][0] + lambda, a[0][1], a[1][1] + lambda);
+    let det = m00 * m11 - m01 * m01;
+    let grad = if det.abs() > 1e-6 {
+        Vec2::new(m11 * rhs.x - m01 * rhs.y, m00 * rhs.y - m01 * rhs.x) / det
+    } else {
+        Vec2::ZERO
+    };
+    (c, grad)
 }
 
 /// Returns (t, distance) of the closest point on segment ab to p.
@@ -1163,14 +1243,23 @@ impl MeshBuilder {
         self.tri(a, c, d, color, facing);
     }
 
-    fn disc(&mut self, center: Vec3, radius: f32, color: [f32; 3]) {
-        let n = 24;
+    /// A disc lying on the plane through `center` with slope `grad`; with `skirt`, also a rim
+    /// reaching that far down into the ground.
+    fn disc(&mut self, center: Vec3, grad: Vec2, radius: f32, color: [f32; 3], skirt: Option<f32>) {
+        let n = 32;
+        let rim = |k: usize| {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            let o = Vec2::new(a.cos(), a.sin()) * radius;
+            center + Vec3::new(o.x, grad.dot(o), o.y)
+        };
         for k in 0..n {
-            let a0 = k as f32 / n as f32 * std::f32::consts::TAU;
-            let a1 = (k + 1) as f32 / n as f32 * std::f32::consts::TAU;
-            let p0 = center + Vec3::new(a0.cos(), 0.0, a0.sin()) * radius;
-            let p1 = center + Vec3::new(a1.cos(), 0.0, a1.sin()) * radius;
+            let (p0, p1) = (rim(k), rim(k + 1));
             self.tri(center, p0, p1, color, Vec3::Y);
+            if let Some(depth) = skirt {
+                let out = (p0 + p1) * 0.5 - center;
+                let down = Vec3::Y * depth;
+                self.quad(p0, p1, p1 - down, p0 - down, CURB, out.with_y(0.0));
+            }
         }
     }
 
@@ -1436,23 +1525,23 @@ fn bridge(m: &mut MeshBuilder, c: &Centerline, r0: f32, r1: f32, hm: &Heightmap)
     for (s, dir) in [(r0, 1.0), (r1, -1.0)] {
         let (p, _) = c.at(s);
         let depth = (p.y - hm.height_at(p.xz()) + 2.0).max(1.5);
-        c.cross_wall(m, s, -edge, edge, -depth, top, CONCRETE, dir);
+        c.cross_wall(m, s, -edge, edge, -depth, -BRIDGE_UNDERSIDE, CONCRETE, dir);
     }
 }
 
 fn node_mesh(net: &RoadNetwork, id: NodeId) -> Option<Mesh> {
-    let c = net.node_world(id);
+    let style = node_style(net, id);
+    if style == NodeStyle::Straight {
+        return None;
+    }
+    let (c, grad) = node_plane(net, id);
     let mut m = MeshBuilder::default();
-    match node_style(net, id) {
-        NodeStyle::Straight => return None,
-        NodeStyle::End => {
-            // Rounded dead end: sidewalk ring with an asphalt turning circle.
-            m.disc(c + Vec3::Y * (SIDEWALK_Y - 0.005), HALF_WIDTH, SIDEWALK);
-            m.disc(c + Vec3::Y * (SIDEWALK_Y + 0.004), ASPHALT_HALF, ASPHALT);
-        }
-        NodeStyle::Junction => {
-            m.disc(c + Vec3::Y * (ASPHALT_Y + 0.003), JUNCTION_RADIUS, ASPHALT);
-        }
+    if style == NodeStyle::End {
+        // Rounded dead end: sidewalk ring with an asphalt turning circle.
+        m.disc(c + Vec3::Y * (SIDEWALK_Y - 0.005), grad, HALF_WIDTH, SIDEWALK, Some(1.4));
+        m.disc(c + Vec3::Y * (SIDEWALK_Y + 0.004), grad, ASPHALT_HALF, ASPHALT, None);
+    } else {
+        m.disc(c + Vec3::Y * (ASPHALT_Y + 0.003), grad, JUNCTION_RADIUS, ASPHALT, Some(1.3));
     }
     Some(m.build())
 }
