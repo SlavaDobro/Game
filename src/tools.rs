@@ -9,6 +9,7 @@ use crate::roads::{
 };
 use crate::terrain::{DirtyChunks, Heightmap};
 use crate::ui::{PointerOverUi, StatusLine};
+use crate::water::WaterSim;
 
 pub struct ToolsPlugin;
 
@@ -144,6 +145,7 @@ fn road_tool(
     mut budget: ResMut<Budget>,
     mut edited: MessageWriter<TerrainEdited>,
     mut status: ResMut<StatusLine>,
+    water: Res<WaterSim>,
 ) {
     if *tool != Tool::Road {
         draft.plan = None;
@@ -160,7 +162,7 @@ fn road_tool(
     };
     let snap = net.snap(ground.xz(), &heightmap);
     draft.snap = Some(snap);
-    draft.plan = draft.start.map(|start| net.plan(start, snap, &heightmap, budget.money));
+    draft.plan = draft.start.map(|start| net.plan(start, snap, &heightmap, &water, budget.money));
 
     if !mouse.just_pressed(MouseButton::Left) {
         return;

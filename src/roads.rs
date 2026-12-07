@@ -10,9 +10,8 @@ use bevy::{
     platform::collections::HashSet, prelude::*,
 };
 
-use crate::terrain::{
-    CELL, DirtyChunks, GRID, Heightmap, WATER_LEVEL, smoothstep, to_grid, vertex_pos,
-};
+use crate::terrain::{CELL, DirtyChunks, GRID, Heightmap, smoothstep, to_grid, vertex_pos};
+use crate::water::WaterSim;
 
 /// Half of the full road width, sidewalks included.
 pub const HALF_WIDTH: f32 = 5.0;
@@ -180,7 +179,14 @@ impl RoadNetwork {
     }
 
     /// Plans a straight road from `start` to `end`, splitting it where it crosses other roads.
-    pub fn plan(&self, start: SnapPoint, end_raw: SnapPoint, hm: &Heightmap, money: i64) -> RoadPlan {
+    pub fn plan(
+        &self,
+        start: SnapPoint,
+        end_raw: SnapPoint,
+        hm: &Heightmap,
+        water: &WaterSim,
+        money: i64,
+    ) -> RoadPlan {
         let mut end = end_raw;
         let fail = |points: Vec<SnapPoint>, msg: &str| RoadPlan {
             length: points.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum(),
@@ -266,11 +272,11 @@ impl RoadNetwork {
         let length: f32 = points.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum();
         let cost = (length.round() as i64) * COST_PER_METER;
         let mut plan = RoadPlan { points, length, cost, error: None };
-        plan.error = self.validate(&plan, hm, money);
+        plan.error = self.validate(&plan, hm, water, money);
         plan
     }
 
-    fn validate(&self, plan: &RoadPlan, hm: &Heightmap, money: i64) -> Option<String> {
+    fn validate(&self, plan: &RoadPlan, hm: &Heightmap, water: &WaterSim, money: i64) -> Option<String> {
         let pts = &plan.points;
         for w in pts.windows(2) {
             let (p, q) = (w[0], w[1]);
@@ -301,7 +307,7 @@ impl RoadNetwork {
                 let t = k as f32 / steps as f32;
                 let xz = p.pos.lerp(q.pos, t);
                 let road_h = p.height + (q.height - p.height) * t;
-                if hm.base_height_at(xz) < WATER_LEVEL + 0.4 {
+                if water.is_wet(xz) {
                     return Some("Нельзя строить по воде (мосты появятся позже)".into());
                 }
                 worst = worst.max((road_h - hm.height_at(xz)).abs());

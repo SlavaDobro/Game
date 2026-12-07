@@ -8,6 +8,7 @@ mod roads;
 mod terrain;
 mod tools;
 mod ui;
+mod water;
 
 use bevy::{prelude::*, window::PresentMode};
 
@@ -24,6 +25,7 @@ fn main() {
         }))
         .add_plugins((
             terrain::TerrainPlugin,
+            water::WaterPlugin,
             environment::EnvironmentPlugin,
             camera::CameraPlugin,
             economy::EconomyPlugin,

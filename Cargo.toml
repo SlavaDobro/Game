@@ -9,7 +9,8 @@ noise = "0.9"
 
 # Fast iteration: optimize dependencies, keep own code quick to compile.
 [profile.dev]
-opt-level = 1
+# The water simulation runs every frame; keep the game's own code fast in debug builds too.
+opt-level = 2
 
 [profile.dev.package."*"]
 opt-level = 3

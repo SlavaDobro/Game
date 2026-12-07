@@ -64,6 +64,7 @@ fn demo_script(
     mut cams: Query<&mut RtsCamera>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
+    water: Res<crate::water::WaterSim>,
 ) {
     *frame += 1;
     let f = *frame;
@@ -80,14 +81,14 @@ fn demo_script(
 
     match f {
         30 => {
-            cam.snap_to(ground(&heightmap, 0.0, 0.0), 0.5, 0.9, 900.0);
+            cam.snap_to(ground(&heightmap, 0.0, 0.0), 0.5, 0.9, 1100.0);
         }
         60 => shot(&mut commands, "01-overview"),
         70 => {
             for &((x0, z0), (x1, z1)) in DEMO_ROADS {
                 let start = net.snap(Vec2::new(x0, z0), &heightmap);
                 let end = net.snap(Vec2::new(x1, z1), &heightmap);
-                let plan = net.plan(start, end, &heightmap, budget.money);
+                let plan = net.plan(start, end, &heightmap, &water, budget.money);
                 match &plan.error {
                     None => {
                         build_road(&mut net, &mut heightmap, &mut dirty, &mut budget, &mut edited, &plan);
@@ -117,7 +118,26 @@ fn demo_script(
         188 => shot(&mut commands, "04b-hill-road-removed"),
         190 => cam.snap_to(ground(&heightmap, -60.0, -350.0), 3.4, 0.35, 420.0),
         220 => shot(&mut commands, "05-mountains"),
-        260 => {
+        // The river: two frames a moment apart show the ripples drifting with the flow.
+        230 => {
+            cam.snap_to(ground(&heightmap, -75.0, 60.0), 0.9, 0.55, 110.0);
+            // Deepest point across the river at a few stations: depth and speed.
+            for z in [-300.0f32, -200.0, -100.0, 0.0, 100.0, 200.0, 300.0, 400.0] {
+                let best = (-200..=100)
+                    .map(|x| Vec2::new(x as f32 * 2.0, z))
+                    .max_by(|a, b| water.depth_at(*a).total_cmp(&water.depth_at(*b)))
+                    .unwrap();
+                let g = crate::terrain::to_grid(best).round();
+                let (i, j) = (g.x as usize, g.y as usize);
+                let v = water.velocity[j * crate::terrain::Heightmap::SIDE + i];
+                info!("river z={z}: x={:.0} depth {:.2} m, speed {:.2} m/s", best.x, water.depth_at(best), v.length());
+            }
+        }
+        270 => shot(&mut commands, "06-river-a"),
+        285 => shot(&mut commands, "06-river-b"),
+        295 => cam.snap_to(ground(&heightmap, -20.0, -300.0), 2.6, 0.6, 220.0),
+        330 => shot(&mut commands, "07-spring"),
+        360 => {
             exit.write(AppExit::Success);
         }
         _ => {}

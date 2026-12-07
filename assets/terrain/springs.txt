@@ -1,0 +1,2 @@
+# x z flow_m3_per_s (game coordinates)
+-40.0 -365.0 40.0

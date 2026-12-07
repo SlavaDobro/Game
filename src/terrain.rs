@@ -1,13 +1,15 @@
-//! Terrain: procedural heightmap, chunked low-poly meshes, height queries and ray casts.
+//! Terrain: heightmap baked from Blender, chunked low-poly meshes, height queries and ray casts.
 //!
-//! The terrain is a regular grid of vertices. Each cell is split into two triangles along the
-//! same diagonal everywhere, and `height_at` interpolates over exactly those triangles, so
-//! anything placed with `height_at` sits precisely on the rendered surface.
+//! The source terrain lives in `art/terrain.blend` and is baked into `assets/terrain/height.bin`
+//! by `tools/blender/terrain_export.py`. The terrain is a regular grid of vertices. Each cell is
+//! split into two triangles along the same diagonal everywhere, and `height_at` interpolates over
+//! exactly those triangles, so anything placed with `height_at` sits precisely on the surface.
+
+use std::path::{Path, PathBuf};
 
 use bevy::{
     asset::RenderAssetUsages, mesh::PrimitiveTopology, platform::collections::HashSet, prelude::*,
 };
-use noise::{Fbm, MultiFractal, NoiseFn, Perlin, RidgedMulti};
 
 /// Number of cells along each side of the map.
 pub const GRID: usize = 256;
@@ -18,20 +20,45 @@ pub const CHUNK: usize = 32;
 pub const CHUNKS: usize = GRID / CHUNK;
 /// Half of the map extent in meters. The map spans [-HALF, HALF] on X and Z.
 pub const HALF: f32 = GRID as f32 * CELL * 0.5;
-/// Water surface height.
+/// Level of the lake around the map.
 pub const WATER_LEVEL: f32 = 0.0;
-
-const SEED: u32 = 7;
 
 pub struct TerrainPlugin;
 
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Heightmap::generate(SEED))
+        app.insert_resource(Heightmap::load())
             .init_resource::<DirtyChunks>()
             .add_systems(Startup, spawn_terrain)
             .add_systems(PostUpdate, rebuild_dirty_chunks);
     }
+}
+
+/// Folder with the game's assets (next to Cargo.toml under `cargo run`, next to the exe otherwise).
+pub fn assets_dir() -> PathBuf {
+    bevy::asset::io::file::FileAssetReader::get_base_path().join("assets")
+}
+
+/// Reads a grid file written by `terrain_export.py`: magic, u32 side, f32 cell, side*side f32.
+pub fn read_grid(path: &Path, magic: &[u8; 4]) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() < 12 || &bytes[0..4] != magic {
+        return Err(format!("{}: not a {} file", path.display(), String::from_utf8_lossy(magic)));
+    }
+    let side = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let cell = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if side != Heightmap::SIDE || (cell - CELL).abs() > 1e-3 {
+        return Err(format!(
+            "{}: grid {side} x {cell} m, the game expects {} x {CELL} m",
+            path.display(),
+            Heightmap::SIDE
+        ));
+    }
+    let data = &bytes[12..];
+    if data.len() != side * side * 4 {
+        return Err(format!("{}: truncated", path.display()));
+    }
+    Ok(data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 #[derive(Resource)]
@@ -40,54 +67,25 @@ pub struct Heightmap {
     pub base: Vec<f32>,
     /// Current terrain, including road cuts and fills.
     pub height: Vec<f32>,
+    /// Water depth the map starts with (river and lake), used for river bed and beach colors.
+    pub initial_water: Vec<f32>,
 }
 
 impl Heightmap {
     pub const SIDE: usize = GRID + 1;
 
-    fn generate(seed: u32) -> Self {
-        let hills: Fbm<Perlin> = Fbm::new(seed).set_octaves(5).set_frequency(1.0);
-        let detail: Fbm<Perlin> = Fbm::new(seed + 1).set_octaves(3).set_frequency(1.0);
-        let ridges: RidgedMulti<Perlin> = RidgedMulti::new(seed + 2).set_octaves(5);
-        let mut base = vec![0.0; Self::SIDE * Self::SIDE];
-
-        for j in 0..Self::SIDE {
-            for i in 0..Self::SIDE {
-                let p = vertex_pos(i, j);
-                let (x, z) = (p.x as f64, p.y as f64);
-
-                // Rolling farmland hills.
-                let mut h = 7.0 + hills.get([x * 0.0035, z * 0.0035]) as f32 * 11.0;
-                h += detail.get([x * 0.02, z * 0.02]) as f32 * 1.2;
-
-                // Mountain range along the northern edge (negative Z).
-                let north = smoothstep(-120.0, -470.0, p.y);
-                let ridge = (ridges.get([x * 0.004, z * 0.004]) as f32 + 1.0) * 0.5;
-                h += north * (18.0 + ridge * 70.0);
-
-                // A gentle highland rise in the south-east.
-                let se = smoothstep(150.0, 480.0, p.x + p.y * 0.6);
-                h += se * 14.0 * (0.6 + hills.get([x * 0.008 + 9.0, z * 0.008]) as f32);
-
-                // A meandering river from north to south carved into a wide flat valley.
-                let river_x = 70.0 * (p.y * 0.0055).sin() + 28.0 * (p.y * 0.017 + 1.3).sin() - 40.0;
-                let d = (p.x - river_x).abs();
-                let valley = smoothstep(24.0, 150.0, d);
-                let valley_floor = 3.5 + (h - 3.5) * 0.35;
-                h = valley_floor + (h - valley_floor) * valley;
-                let bank = smoothstep(9.0, 26.0, d);
-                h = -3.0 + (h + 3.0) * bank;
-
-                // The valley is an island: land slopes into a lake at the map edge.
-                let edge = (HALF - p.x.abs()).min(HALF - p.y.abs());
-                let shore = smoothstep(0.0, 80.0, edge);
-                h = -5.0 + (h + 5.0) * shore;
-
-                base[j * Self::SIDE + i] = h;
-            }
-        }
-
-        Self { height: base.clone(), base }
+    fn load() -> Self {
+        let dir = assets_dir().join("terrain");
+        let base = read_grid(&dir.join("height.bin"), b"DLHM").unwrap_or_else(|e| {
+            panic!(
+                "Cannot load terrain ({e}). Bake it with: blender -b art/terrain.blend -P tools/blender/terrain_export.py"
+            )
+        });
+        let initial_water = read_grid(&dir.join("water.bin"), b"DLWD").unwrap_or_else(|e| {
+            warn!("No initial water ({e}), starting with only the lake");
+            base.iter().map(|h| (WATER_LEVEL - h).max(0.0)).collect()
+        });
+        Self { height: base.clone(), base, initial_water }
     }
 
     #[inline]
@@ -103,11 +101,6 @@ impl Heightmap {
     /// Height of the rendered surface at world position (x, z).
     pub fn height_at(&self, p: Vec2) -> f32 {
         sample(&self.height, p)
-    }
-
-    /// Height of the natural (unmodified) terrain at world position (x, z).
-    pub fn base_height_at(&self, p: Vec2) -> f32 {
-        sample(&self.base, p)
     }
 
     pub fn in_bounds(p: Vec2, margin: f32) -> bool {
@@ -249,22 +242,7 @@ fn spawn_terrain(
         }
     }
 
-    // Water surface, extended well past the map edge.
-    commands.spawn((
-        Name::new("Water"),
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(HALF * 6.0, HALF * 6.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgba(0.16, 0.42, 0.55, 0.82),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.08,
-            reflectance: 0.6,
-            ..default()
-        })),
-        Transform::from_xyz(0.0, WATER_LEVEL, 0.0),
-        bevy::light::NotShadowCaster,
-    ));
-
-    // Ground skirt outside the playable area so the world doesn't end in a void.
+    // Lake bed outside the playable area, seen through the water.
     commands.spawn((
         Name::new("Outer ground"),
         Mesh3d(meshes.add(Plane3d::default().mesh().size(HALF * 6.0, HALF * 6.0))),
@@ -273,7 +251,7 @@ fn spawn_terrain(
             perceptual_roughness: 1.0,
             ..default()
         })),
-        Transform::from_xyz(0.0, -6.0, 0.0),
+        Transform::from_xyz(0.0, -13.0, 0.0),
     ));
 }
 
@@ -360,8 +338,25 @@ fn surface_color(hm: &Heightmap, i: usize, j: usize, k: u32, tri: [Vec3; 3], n: 
     c = c.lerp(rock, smoothstep(0.18, 0.34, slope));
     c = c.lerp(rock, smoothstep(40.0, 55.0, h));
     c = c.lerp(snow, smoothstep(72.0, 80.0, h) * (1.0 - smoothstep(0.35, 0.55, slope)));
-    c = c.lerp(sand, 1.0 - smoothstep(0.2, 1.1, h));
-    c = c.lerp(riverbed, 1.0 - smoothstep(-0.8, 0.2, h));
+    // Beaches and river beds come from where the water starts out.
+    let wet = |a: usize, b: usize| hm.initial_water[Heightmap::idx(a, b)];
+    let under = corners.iter().map(|&(a, b)| wet(a, b)).fold(0.0f32, f32::max);
+    // Beach strength fades with distance to the nearest wet point (up to ~2.5 cells).
+    let center = (corners[0].0 as f32 + corners[1].0 as f32 + corners[2].0 as f32) / 3.0;
+    let center_j = (corners[0].1 as f32 + corners[1].1 as f32 + corners[2].1 as f32) / 3.0;
+    let mut near = 0.0f32;
+    for dj in -3i32..=3 {
+        for di in -3i32..=3 {
+            let (a, b) = (i as i32 + di, j as i32 + dj);
+            if a >= 0 && b >= 0 && (a as usize) < Heightmap::SIDE && (b as usize) < Heightmap::SIDE {
+                let dist = Vec2::new(a as f32 - center, b as f32 - center_j).length();
+                let w = smoothstep(0.05, 0.3, wet(a as usize, b as usize)) * (1.0 - smoothstep(0.8, 2.2, dist));
+                near = near.max(w);
+            }
+        }
+    }
+    c = c.lerp(sand, near);
+    c = c.lerp(riverbed, smoothstep(0.2, 0.6, under));
     let c = c + Vec3::splat(jitter);
     // Vertex colors are linear; the palette above is authored in sRGB.
     LinearRgba::from(Color::srgb(c.x, c.y, c.z)).to_f32_array()

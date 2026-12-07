@@ -1,7 +1,8 @@
-//! Sun, sky and decorative vegetation.
+//! Sun, sky and vegetation (trees, bushes and rocks modelled in Blender).
 
 use bevy::{
-    asset::RenderAssetUsages, light::CascadeShadowConfigBuilder, mesh::PrimitiveTopology,
+    gltf::{Gltf, GltfMesh},
+    light::CascadeShadowConfigBuilder,
     prelude::*,
 };
 use noise::{NoiseFn, Perlin};
@@ -19,8 +20,8 @@ impl Plugin for EnvironmentPlugin {
                 brightness: 900.0,
                 ..default()
             })
-            .add_systems(Startup, (spawn_sun, spawn_trees))
-            .add_systems(Update, clear_trees_under_roads);
+            .add_systems(Startup, (spawn_sun, load_vegetation))
+            .add_systems(Update, (spawn_vegetation, clear_trees_under_roads));
     }
 }
 
@@ -44,27 +45,85 @@ fn spawn_sun(mut commands: Commands) {
     ));
 }
 
+/// Any vegetation or rock instance; cleared where roads are built.
 #[derive(Component)]
 pub struct Tree;
 
-fn spawn_trees(
+/// Models made in Blender by tools/blender/trees_generate.py.
+#[derive(Resource)]
+struct VegetationAssets {
+    gltf: Handle<Gltf>,
+    spawned: bool,
+}
+
+fn load_vegetation(mut commands: Commands, asset_server: Res<AssetServer>) {
+    commands.insert_resource(VegetationAssets {
+        gltf: asset_server.load("models/trees.glb"),
+        spawned: false,
+    });
+}
+
+/// Scatters the vegetation once the glTF file has loaded.
+fn spawn_vegetation(
     mut commands: Commands,
+    mut assets: ResMut<VegetationAssets>,
+    gltfs: Res<Assets<Gltf>>,
+    gltf_meshes: Res<Assets<GltfMesh>>,
     heightmap: Res<Heightmap>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    water: Res<crate::water::WaterSim>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    if assets.spawned {
+        return;
+    }
+    let Some(gltf) = gltfs.get(&assets.gltf) else {
+        return;
+    };
+    let mesh = |name: &str| -> Option<Handle<Mesh>> {
+        let handle = gltf.named_meshes.get(name)?;
+        Some(gltf_meshes.get(handle)?.primitives.first()?.mesh.clone())
+    };
+    let names = [
+        "Spruce_A", "Spruce_B", "Pine_A", "Pine_B", "Oak_A", "Oak_B", "Birch_A", "Bush_A", "Rock_A",
+        "Rock_B",
+    ];
+    let mut models = Vec::new();
+    for name in names {
+        match mesh(name) {
+            Some(m) => models.push(m),
+            None => {
+                error!("trees.glb has no mesh {name}; re-run tools/blender/trees_generate.py");
+                assets.spawned = true;
+                return;
+            }
+        }
+    }
+    let [spruce_a, spruce_b, pine_a, pine_b, oak_a, oak_b, birch, bush, rock_a, rock_b] =
+        <[Handle<Mesh>; 10]>::try_from(models).unwrap();
+    assets.spawned = true;
+
+    // Colors come from the vertex colors painted in Blender.
     let material = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 0.9,
         ..default()
     });
-    let conifer = meshes.add(tree_mesh(TreeKind::Conifer));
-    let broadleaf = meshes.add(tree_mesh(TreeKind::Broadleaf));
     let forest = Perlin::new(42);
+    let mut spawn = |mesh: &Handle<Mesh>, p: Vec2, y: f32, yaw: f32, scale: Vec3| {
+        commands.spawn((
+            Tree,
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform::from_xyz(p.x, y, p.y)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(scale),
+        ));
+    };
 
     // Jittered grid scatter, density driven by a forest noise mask.
     let spacing = 9.0;
     let n = (HALF * 2.0 / spacing) as u32;
+    let mut count = 0;
     for gz in 0..n {
         for gx in 0..n {
             let jx = hash2(gx, gz * 3 + 1);
@@ -74,34 +133,75 @@ fn spawn_trees(
                 -HALF + (gz as f32 + jz) * spacing,
             );
             let h = heightmap.height_at(p);
-            if !(1.6..48.0).contains(&h) {
+            if h < 0.5 {
                 continue;
             }
-            // Avoid steep rock faces.
+            // Keep a strip of open bank along the river and the sea.
+            if [Vec2::ZERO, Vec2::X * 7.0, -Vec2::X * 7.0, Vec2::Y * 7.0, -Vec2::Y * 7.0]
+                .iter()
+                .any(|o| water.depth_at(p + *o) > 0.05)
+            {
+                continue;
+            }
             let dx = heightmap.height_at(p + Vec2::X * 2.0) - heightmap.height_at(p - Vec2::X * 2.0);
             let dz = heightmap.height_at(p + Vec2::Y * 2.0) - heightmap.height_at(p - Vec2::Y * 2.0);
-            if (dx * dx + dz * dz).sqrt() / 4.0 > 0.55 {
+            let slope = (dx * dx + dz * dz).sqrt() / 4.0;
+            let yaw = hash2(gx + 3, gz + 5) * std::f32::consts::TAU;
+            let pick = hash2(gx + 101, gz + 37);
+            let size = hash2(gx + 7, gz + 77);
+
+            // Bare rock: steep faces and high mountains get boulders instead of trees.
+            if slope > 0.55 || h > 48.0 {
+                if hash2(gx * 5 + 2, gz * 3 + 9) < 0.12 {
+                    let rock = if pick < 0.5 { &rock_a } else { &rock_b };
+                    let s = 0.8 + size * 1.4;
+                    spawn(rock, p, h - 0.3 * s, yaw, Vec3::new(s, s * (0.7 + pick * 0.5), s));
+                    count += 1;
+                }
                 continue;
             }
+
             let mask = forest.get([p.x as f64 * 0.006, p.y as f64 * 0.006]) as f32;
             let density = smoothstep(0.05, 0.45, mask) * 0.9 + 0.025;
-            if hash2(gx * 13 + 5, gz * 17 + 11) > density {
+            let roll = hash2(gx * 13 + 5, gz * 17 + 11);
+            if roll > density {
+                // Open meadow: an occasional bush or stone, more of them at forest edges.
+                let edge = smoothstep(-0.15, 0.1, mask) * 0.12 + 0.02;
+                if roll - density < edge {
+                    if pick < 0.8 {
+                        let s = 0.7 + size * 0.8;
+                        spawn(&bush, p, h - 0.1, yaw, Vec3::splat(s));
+                    } else {
+                        let s = 0.5 + size * 0.7;
+                        spawn(&rock_a, p, h - 0.25 * s, yaw, Vec3::splat(s));
+                    }
+                    count += 1;
+                }
                 continue;
             }
-            let high = smoothstep(14.0, 30.0, h);
-            let kind_conifer = hash2(gx + 101, gz + 37) < 0.35 + high * 0.6;
-            let scale = 0.75 + hash2(gx + 7, gz + 77) * 0.6;
-            let yaw = hash2(gx + 3, gz + 5) * std::f32::consts::TAU;
-            commands.spawn((
-                Tree,
-                Mesh3d(if kind_conifer { conifer.clone() } else { broadleaf.clone() }),
-                MeshMaterial3d(material.clone()),
-                Transform::from_xyz(p.x, h - 0.2, p.y)
-                    .with_rotation(Quat::from_rotation_y(yaw))
-                    .with_scale(Vec3::splat(scale)),
-            ));
+
+            // Spruce takes over with altitude; the valley has oak, birch and pine.
+            let high = smoothstep(14.0, 32.0, h);
+            let model = if pick < 0.2 + high * 0.75 {
+                if size < 0.5 { &spruce_a } else { &spruce_b }
+            } else {
+                let q = hash2(gx + 59, gz + 23);
+                if q < 0.4 {
+                    if size < 0.5 { &oak_a } else { &oak_b }
+                } else if q < 0.7 {
+                    &birch
+                } else if size < 0.5 {
+                    &pine_a
+                } else {
+                    &pine_b
+                }
+            };
+            let s = 0.75 + size * 0.5;
+            spawn(model, p, h - 0.2, yaw, Vec3::splat(s));
+            count += 1;
         }
     }
+    info!("vegetation: {count} instances");
 }
 
 fn clear_trees_under_roads(
@@ -134,88 +234,4 @@ fn clear_trees_under_roads(
             commands.entity(e).despawn();
         }
     }
-}
-
-enum TreeKind {
-    Conifer,
-    Broadleaf,
-}
-
-/// A tiny low-poly tree with vertex colors.
-fn tree_mesh(kind: TreeKind) -> Mesh {
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut colors: Vec<[f32; 4]> = Vec::new();
-    // Winding is fixed up so every face points away from the trunk axis (flat caps face down).
-    let mut tri = |a: Vec3, b: Vec3, c: Vec3, col: Color| {
-        let centroid = (a + b + c) / 3.0;
-        let facing = if (a.y - b.y).abs() < 1e-4 && (b.y - c.y).abs() < 1e-4 {
-            Vec3::NEG_Y // flat faces are the undersides of the foliage
-        } else {
-            Vec3::new(centroid.x, 0.25, centroid.z)
-        };
-        let mut n = (b - a).cross(c - a).normalize_or(Vec3::Y);
-        let (b, c) = if n.dot(facing) < 0.0 {
-            n = -n;
-            (c, b)
-        } else {
-            (b, c)
-        };
-        let col = LinearRgba::from(col).to_f32_array();
-        for p in [a, b, c] {
-            positions.push(p.to_array());
-            normals.push(n.to_array());
-            colors.push(col);
-        }
-    };
-    let sides = 6;
-    let ring = |r: f32, y: f32, k: usize| {
-        let a = k as f32 / sides as f32 * std::f32::consts::TAU;
-        Vec3::new(a.cos() * r, y, a.sin() * r)
-    };
-    let trunk = Color::srgb(0.42, 0.30, 0.20);
-    // Trunk.
-    for k in 0..sides {
-        let (a0, a1) = (ring(0.35, 0.0, k), ring(0.35, 0.0, k + 1));
-        let (b0, b1) = (ring(0.28, 2.6, k), ring(0.28, 2.6, k + 1));
-        tri(a0, b1, b0, trunk);
-        tri(a0, a1, b1, trunk);
-    }
-    match kind {
-        TreeKind::Conifer => {
-            let greens = [Color::srgb(0.20, 0.40, 0.25), Color::srgb(0.24, 0.46, 0.28)];
-            for (layer, (y0, r, hgt)) in [(1.8, 3.0, 5.0), (4.2, 2.3, 4.6), (6.6, 1.5, 3.8)].into_iter().enumerate() {
-                let tip = Vec3::new(0.0, y0 + hgt, 0.0);
-                for k in 0..sides {
-                    let (p0, p1) = (ring(r, y0, k), ring(r, y0, k + 1));
-                    tri(p0, tip, p1, greens[(layer + k) % 2]);
-                    tri(p0, p1, Vec3::new(0.0, y0, 0.0), greens[0]);
-                }
-            }
-        }
-        TreeKind::Broadleaf => {
-            // A faceted blob: two stacked hexagonal "domes".
-            let leaf = [Color::srgb(0.36, 0.56, 0.24), Color::srgb(0.42, 0.62, 0.27)];
-            let rings = [(2.0, 1.4), (3.6, 3.1), (5.6, 3.3), (7.4, 2.2)];
-            for w in rings.windows(2) {
-                let ((y0, r0), (y1, r1)) = (w[0], w[1]);
-                for k in 0..sides {
-                    let (a0, a1) = (ring(r0, y0, k), ring(r0, y0, k + 1));
-                    let (b0, b1) = (ring(r1, y1, k), ring(r1, y1, k + 1));
-                    tri(a0, b1, b0, leaf[k % 2]);
-                    tri(a0, a1, b1, leaf[(k + 1) % 2]);
-                }
-            }
-            let top = Vec3::new(0.0, 8.6, 0.0);
-            let bottom = Vec3::new(0.0, 2.0, 0.0);
-            for k in 0..sides {
-                tri(ring(2.2, 7.4, k), ring(2.2, 7.4, k + 1), top, leaf[k % 2]);
-                tri(ring(1.4, 2.0, k + 1), ring(1.4, 2.0, k), bottom, leaf[0]);
-            }
-        }
-    }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
 }
