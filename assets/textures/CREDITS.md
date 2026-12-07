@@ -26,3 +26,18 @@
 | `trees/fir_tree_01` | ель: хвоя, кора | Rob Tuytel, Rico Cilliers | https://polyhaven.com/a/fir_tree_01 |
 | `trees/pine_tree_01` | сосна: хвоя, кора | Rob Tuytel, Rico Cilliers | https://polyhaven.com/a/pine_tree_01 |
 | `trees/tree_small_02` | дуб, берёза, кусты: листья, кора | Rico Cilliers | https://polyhaven.com/a/tree_small_02 |
+
+## Жители
+
+Модели собраны скриптом `tools/blender/people_generate.py` в расширении Blender
+[MPFB](http://static.makehumancommunity.org/mpfb.html) из базовой модели и набора
+**MakeHuman system assets** (MakeHuman Community, Data Collection AB, Joel Palmius, Jonas Hauquier),
+лицензия [CC0](https://creativecommons.org/publicdomain/zero/1.0/) у всех ассетов набора.
+Сам MPFB распространяется под GPL-3.0, но это инструмент: в игру попадают только сгенерированные
+сетки и текстуры, на которые GPL не распространяется.
+
+| Файлы | Что взято из набора |
+|---|---|
+| `models/people/man.glb`, `textures/people/man_*.png` | тело, кожа young_caucasian_male, куртка male_casualsuit05, ботинки shoes01, причёска short02, брови eyebrow001, глаза brown |
+| `models/people/woman.glb`, `textures/people/woman_*.png` | тело, кожа young_caucasian_female, блузка с юбкой female_elegantsuit01, сапоги shoes03, причёска ponytail01, брови eyebrow010, глаза bluegreen |
+| `models/people/child.glb`, `textures/people/child_*.png` | тело, кожа young_caucasian_male, футболка с джинсами male_casualsuit06, кеды shoes05, причёска short04, брови eyebrow001, глаза blue |

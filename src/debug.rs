@@ -72,6 +72,7 @@ fn demo_script(
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
     water: Res<crate::water::WaterSim>,
+    people: Query<(&crate::people::Person, &Transform)>,
 ) {
     *frame += 1;
     // The first seconds go to compiling shaders (sky, terrain, SSAO, TAA): the screen is blank
@@ -194,7 +195,23 @@ fn demo_script(
         650 => shot(&mut commands, "16-junction"),
         655 => cam.snap_to(ground(&heightmap, 150.0, 130.0), 0.4, 0.6, 50.0),
         685 => shot(&mut commands, "17-junction-2"),
-        690 => {
+        // The townspeople, from the front and from above.
+        690 | 725 | 760 => {
+            let (key, yaw, pitch, dist) = match f {
+                690 => ("man", 0.5, 0.22, 6.0),
+                725 => ("child", -0.6, 0.3, 6.5),
+                _ => ("woman", 2.4, 0.75, 22.0),
+            };
+            if let Some((_, tf)) = people.iter().find(|(p, _)| p.key() == key) {
+                let facing = tf.rotation * Vec3::Z;
+                info!("{key} at {:.1} on the sidewalk", tf.translation);
+                cam.snap_to(tf.translation + Vec3::Y * 1.0 + facing * 1.5, facing.x.atan2(facing.z) + yaw, pitch, dist);
+            }
+        }
+        720 => shot(&mut commands, "18-man"),
+        755 => shot(&mut commands, "19-child"),
+        790 => shot(&mut commands, "20-family"),
+        795 => {
             exit.write(AppExit::Success);
         }
         _ => {}

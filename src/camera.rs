@@ -40,7 +40,7 @@ pub struct RtsCamera {
 }
 
 impl RtsCamera {
-    pub const MIN_DIST: f32 = 18.0;
+    pub const MIN_DIST: f32 = 5.0;
     pub const MAX_DIST: f32 = 1100.0;
 
     pub fn new(focus: Vec3, yaw: f32, pitch: f32, distance: f32) -> Self {

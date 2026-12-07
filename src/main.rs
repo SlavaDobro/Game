@@ -5,6 +5,7 @@ mod debug;
 mod economy;
 mod environment;
 mod road_route;
+mod people;
 mod roads;
 mod terrain;
 mod terrain_material;
@@ -32,6 +33,7 @@ fn main() {
             camera::CameraPlugin,
             economy::EconomyPlugin,
             roads::RoadsPlugin,
+            people::PeoplePlugin,
             tools::ToolsPlugin,
             ui::UiPlugin,
             debug::DebugPlugin,

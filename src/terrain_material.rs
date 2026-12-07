@@ -144,7 +144,13 @@ fn build_texture(sets: &[&str], map: &str, size: u32, srgb: bool, array: bool) -
 /// - every mip's alpha is rescaled to keep the same share of pixels above the cutoff as the
 ///   full-size card. Plain box-filtered alpha shrinks with each mip and far trees go bald.
 pub fn card_texture(name: &str, cutoff: f32) -> Image {
-    let path = assets_dir().join("textures/trees/cards").join(format!("{name}.png"));
+    cutout_texture(&format!("textures/trees/cards/{name}.png"), cutoff)
+}
+
+/// An RGBA texture under assets/ for an alpha-masked material, prepared like the foliage
+/// cards (see [`card_texture`]).
+pub fn cutout_texture(rel_path: &str, cutoff: f32) -> Image {
+    let path = assets_dir().join(rel_path);
     let mut img = image::open(&path)
         .unwrap_or_else(|e| panic!("Cannot load {}: {e}", path.display()))
         .to_rgba8();
@@ -173,6 +179,39 @@ pub fn card_texture(name: &str, cutoff: f32) -> Image {
         Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         TextureDimension::D2,
         TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.data = Some(data);
+    image.texture_descriptor.mip_level_count = mips;
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 4,
+        ..default()
+    });
+    image
+}
+
+/// A linear (non-colour) texture under assets/, e.g. a normal map, with a full mip chain.
+pub fn linear_texture(rel_path: &str) -> Image {
+    let path = assets_dir().join(rel_path);
+    let img = image::open(&path)
+        .unwrap_or_else(|e| panic!("Cannot load {}: {e}", path.display()))
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let mips = w.max(h).ilog2() + 1;
+    let mut data = img.as_raw().clone();
+    for mip in 1..mips {
+        let level = image::imageops::resize(&img, (w >> mip).max(1), (h >> mip).max(1), FilterType::Triangle);
+        data.extend_from_slice(level.as_raw());
+    }
+    let mut image = Image::new_uninit(
+        Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD,
     );
     image.data = Some(data);

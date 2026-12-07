@@ -22,7 +22,7 @@ use crate::water::WaterSim;
 /// Half of the full road width, sidewalks included.
 pub const HALF_WIDTH: f32 = 5.0;
 /// Half of the carriageway (asphalt) width.
-const ASPHALT_HALF: f32 = 3.6;
+pub(crate) const ASPHALT_HALF: f32 = 3.6;
 /// Terrain within this distance of the road centreline is fully flattened onto the road.
 pub const FLATTEN_INNER: f32 = HALF_WIDTH + 5.0;
 /// Terrain blends back to natural ground between INNER and OUTER.
@@ -38,8 +38,8 @@ const JUNCTION_RADIUS: f32 = 9.0;
 /// Bridge piers are about this far apart.
 const PIER_SPACING: f32 = 24.0;
 
-const SIDEWALK_Y: f32 = 0.24;
-const ASPHALT_Y: f32 = 0.10;
+pub(crate) const SIDEWALK_Y: f32 = 0.24;
+pub(crate) const ASPHALT_Y: f32 = 0.10;
 const MARK_Y: f32 = 0.115;
 
 pub struct RoadsPlugin;
@@ -250,7 +250,7 @@ impl RoadNetwork {
     }
 
     /// Direction in which segment `seg` leaves node `node`.
-    fn leaving_dir(&self, seg: SegId, node: NodeId) -> Vec2 {
+    pub(crate) fn leaving_dir(&self, seg: SegId, node: NodeId) -> Vec2 {
         let s = &self.segments[&seg];
         s.leaving_dir(s.a == node)
     }
@@ -1162,7 +1162,7 @@ fn sync_road_meshes(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum NodeStyle {
+pub(crate) enum NodeStyle {
     /// Dead end: rounded cap.
     End,
     /// Two roads continuing almost straight: nothing to draw.
@@ -1171,7 +1171,7 @@ enum NodeStyle {
     Junction,
 }
 
-fn node_style(net: &RoadNetwork, id: NodeId) -> NodeStyle {
+pub(crate) fn node_style(net: &RoadNetwork, id: NodeId) -> NodeStyle {
     let node = &net.nodes[&id];
     match node.segments.len() {
         0 | 1 => NodeStyle::End,
@@ -1274,7 +1274,7 @@ impl MeshBuilder {
 
 /// A road centreline prepared for meshing: distance along, position and sideways direction
 /// at every station (the side vectors are averaged at bends so pieces join without gaps).
-struct Centerline {
+pub(crate) struct Centerline {
     s: Vec<f32>,
     p: Vec<Vec3>,
     side: Vec<Vec3>,
@@ -1301,12 +1301,28 @@ impl Centerline {
         Self { s, p: path.to_vec(), side }
     }
 
-    fn len(&self) -> f32 {
+    /// The centreline of segment `id` exactly as its mesh is built (shared cross-sections at
+    /// straight-through nodes).
+    pub(crate) fn for_segment(net: &RoadNetwork, id: SegId) -> Self {
+        let seg = &net.segments[&id];
+        let fwd_a = (node_style(net, seg.a) == NodeStyle::Straight).then(|| through_dir(net, seg.a, id));
+        let fwd_b = (node_style(net, seg.b) == NodeStyle::Straight).then(|| -through_dir(net, seg.b, id));
+        Self::new(&seg.path, fwd_a, fwd_b)
+    }
+
+    pub(crate) fn len(&self) -> f32 {
         *self.s.last().unwrap()
     }
 
+    /// Point at distance `s` along, `lat` to the side (+ along the side vector), `y` above
+    /// the road surface.
+    pub(crate) fn point(&self, s: f32, lat: f32, y: f32) -> Vec3 {
+        let (p, side) = self.at(s);
+        p + side * lat + Vec3::Y * y
+    }
+
     /// Position and sideways direction at distance `s` along.
-    fn at(&self, s: f32) -> (Vec3, Vec3) {
+    pub(crate) fn at(&self, s: f32) -> (Vec3, Vec3) {
         let s = s.clamp(0.0, self.len());
         let k = self.s.partition_point(|&x| x <= s).saturating_sub(1).min(self.p.len() - 2);
         let t = ((s - self.s[k]) / (self.s[k + 1] - self.s[k]).max(1e-6)).clamp(0.0, 1.0);
@@ -1370,7 +1386,7 @@ impl Centerline {
 }
 
 /// Runs of equal span along a segment: (span, start, end) in metres along.
-fn span_runs(c: &Centerline, spans: &[Span]) -> Vec<(Span, f32, f32)> {
+pub(crate) fn span_runs(c: &Centerline, spans: &[Span]) -> Vec<(Span, f32, f32)> {
     let mut runs: Vec<(Span, f32, f32)> = Vec::new();
     for (k, &span) in spans.iter().enumerate() {
         match runs.last_mut() {
@@ -1383,14 +1399,9 @@ fn span_runs(c: &Centerline, spans: &[Span]) -> Vec<(Span, f32, f32)> {
 
 fn segment_mesh(net: &RoadNetwork, id: SegId, hm: &Heightmap) -> Mesh {
     let seg = &net.segments[&id];
-    let style_a = node_style(net, seg.a);
-    let style_b = node_style(net, seg.b);
-    let fwd_a = (style_a == NodeStyle::Straight).then(|| through_dir(net, seg.a, id));
-    let fwd_b = (style_b == NodeStyle::Straight).then(|| -through_dir(net, seg.b, id));
-    let c = Centerline::new(&seg.path, fwd_a, fwd_b);
+    let c = Centerline::for_segment(net, id);
     let len = c.len();
-    let trim = |s: NodeStyle| if s == NodeStyle::Junction { JUNCTION_TRIM } else { 0.0 };
-    let (ta, tb) = (trim(style_a), trim(style_b));
+    let (ta, tb) = (sidewalk_trim(net, seg.a), sidewalk_trim(net, seg.b));
     let runs = span_runs(&c, &seg.spans);
     let mut m = MeshBuilder::default();
 
@@ -1441,7 +1452,7 @@ fn segment_mesh(net: &RoadNetwork, id: SegId, hm: &Heightmap) -> Mesh {
         t += 6.0;
     }
     // Zebra crossings on the approaches to junctions.
-    if len > ta + tb + 6.0 {
+    if has_zebras(len, ta, tb) {
         let stripes = 6;
         let w = ASPHALT_HALF * 2.0 / (stripes as f32 * 2.0 - 1.0);
         let mut zebra = |s0: f32| {
@@ -1542,8 +1553,96 @@ fn node_mesh(net: &RoadNetwork, id: NodeId) -> Option<Mesh> {
         m.disc(c + Vec3::Y * (SIDEWALK_Y + 0.004), grad, ASPHALT_HALF, ASPHALT, None);
     } else {
         m.disc(c + Vec3::Y * (ASPHALT_Y + 0.003), grad, JUNCTION_RADIUS, ASPHALT, Some(1.3));
+        // Sidewalks round the corners, from the end of one road's sidewalk to the next.
+        for corner in junction_corners(net, id) {
+            let edge = |(seg, s, lat): (SegId, f32, f32)| {
+                let line = Centerline::for_segment(net, seg);
+                let sign = lat.signum();
+                (line.point(s, sign * ASPHALT_HALF, SIDEWALK_Y), line.point(s, sign * HALF_WIDTH, SIDEWALK_Y))
+            };
+            let ((in0, out0), (in1, out1)) = (edge(corner.from), edge(corner.to));
+            m.quad(in0, out0, out1, in1, SIDEWALK, Vec3::Y);
+            let curb = Vec3::Y * (SIDEWALK_Y - ASPHALT_Y);
+            let towards = c - (in0 + in1) * 0.5;
+            m.quad(in0, in1, in1 - curb, in0 - curb, CURB, towards.with_y(0.0));
+            let skirt = Vec3::Y * (SIDEWALK_Y + 1.2);
+            m.quad(out0, out1, out1 - skirt, out0 - skirt, CURB, -towards.with_y(0.0));
+        }
     }
     Some(m.build())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sidewalks (used by the meshes and by pedestrians)
+// ---------------------------------------------------------------------------------------------
+
+/// Middle of a sidewalk, sideways from the centreline.
+pub const SIDEWALK_MID: f32 = (ASPHALT_HALF + HALF_WIDTH) * 0.5;
+
+/// Where sidewalks stop short of node `node` (at junction plates).
+pub(crate) fn sidewalk_trim(net: &RoadNetwork, node: NodeId) -> f32 {
+    if node_style(net, node) == NodeStyle::Junction { JUNCTION_TRIM } else { 0.0 }
+}
+
+fn has_zebras(len: f32, ta: f32, tb: f32) -> bool {
+    len > ta + tb + 6.0
+}
+
+/// Distances along segment `id` of the zebra crossings' middles near its `a` and `b` ends.
+pub(crate) fn zebra_centres(net: &RoadNetwork, id: SegId) -> [Option<f32>; 2] {
+    let seg = &net.segments[&id];
+    let len = seg.length();
+    let (ta, tb) = (sidewalk_trim(net, seg.a), sidewalk_trim(net, seg.b));
+    if !has_zebras(len, ta, tb) {
+        return [None, None];
+    }
+    [(ta > 0.0).then_some(ta + 1.7), (tb > 0.0).then_some(len - tb - 1.7)]
+}
+
+/// A sidewalk round a junction corner, between the sidewalk ends of two neighbouring roads:
+/// (segment, distance along, signed side offset) at each end.
+pub(crate) struct Corner {
+    pub from: (SegId, f32, f32),
+    pub to: (SegId, f32, f32),
+}
+
+/// The corners of a junction: between every pair of neighbouring roads that leave it at an
+/// angle of 40-200 degrees (a narrower or reflex gap gets no sidewalk).
+pub(crate) fn junction_corners(net: &RoadNetwork, node: NodeId) -> Vec<Corner> {
+    let mut arms: Vec<(SegId, Vec2, f32)> = net.nodes[&node]
+        .segments
+        .iter()
+        .map(|&seg| {
+            let d = net.leaving_dir(seg, node);
+            (seg, d, d.y.atan2(d.x))
+        })
+        .collect();
+    if arms.len() < 2 {
+        return Vec::new();
+    }
+    arms.sort_by(|a, b| a.2.total_cmp(&b.2));
+    // The sidewalk end of `seg` at this node on the side facing `towards`.
+    let end = |seg: SegId, towards: Vec2| {
+        let s_seg = &net.segments[&seg];
+        let line = Centerline::for_segment(net, seg);
+        let s = if s_seg.a == node { sidewalk_trim(net, node) } else { line.len() - sidewalk_trim(net, node) };
+        let (_, side) = line.at(s);
+        (seg, s, SIDEWALK_MID * side.xz().dot(towards).signum())
+    };
+    let mut out = Vec::new();
+    for i in 0..arms.len() {
+        let (a, b) = (arms[i], arms[(i + 1) % arms.len()]);
+        if a.0 == b.0 {
+            continue;
+        }
+        let gap = (b.2 - a.2).rem_euclid(std::f32::consts::TAU).to_degrees();
+        if !(40.0..=200.0).contains(&gap) {
+            continue;
+        }
+        // The corner lies anticlockwise of `a` and clockwise of `b`.
+        out.push(Corner { from: end(a.0, Vec2::new(-a.1.y, a.1.x)), to: end(b.0, Vec2::new(b.1.y, -b.1.x)) });
+    }
+    out
 }
 
 /// Height at which the preview and outlines of a planned road are drawn: on the road, or on

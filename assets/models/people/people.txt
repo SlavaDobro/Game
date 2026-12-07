@@ -1,0 +1,4 @@
+# key  stride (m travelled per walk cycle); written by tools/blender/people_generate.py
+man 1.4764
+woman 1.1441
+child 0.8469
