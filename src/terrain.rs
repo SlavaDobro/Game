@@ -7,8 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::terrain_material::{self, TerrainMaterial};
 use bevy::{
-    asset::RenderAssetUsages, mesh::PrimitiveTopology, platform::collections::HashSet, prelude::*,
+    asset::RenderAssetUsages, mesh::{Indices, PrimitiveTopology}, platform::collections::HashSet, prelude::*,
 };
 
 /// Number of cells along each side of the map.
@@ -27,7 +28,8 @@ pub struct TerrainPlugin;
 
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(Heightmap::load())
+        app.add_plugins(MaterialPlugin::<TerrainMaterial>::default())
+            .insert_resource(Heightmap::load())
             .init_resource::<DirtyChunks>()
             .add_systems(Startup, spawn_terrain)
             .add_systems(PostUpdate, rebuild_dirty_chunks);
@@ -222,13 +224,10 @@ fn spawn_terrain(
     heightmap: Res<Heightmap>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
-    let material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.95,
-        reflectance: 0.15,
-        ..default()
-    });
+    let material = terrain_material::create(&mut images, &mut terrain_materials);
 
     for cz in 0..CHUNKS {
         for cx in 0..CHUNKS {
@@ -242,12 +241,12 @@ fn spawn_terrain(
         }
     }
 
-    // Lake bed outside the playable area, seen through the water.
+    // Sea bed outside the playable area, seen through the water; reaches the horizon.
     commands.spawn((
         Name::new("Outer ground"),
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(HALF * 6.0, HALF * 6.0))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(40_000.0, 40_000.0))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.30, 0.42, 0.24),
+            base_color: Color::srgb(0.30, 0.33, 0.28),
             perceptual_roughness: 1.0,
             ..default()
         })),
@@ -272,31 +271,40 @@ fn rebuild_dirty_chunks(
     dirty.0.clear();
 }
 
-/// Builds a flat-shaded (faceted) mesh for one chunk with per-triangle colors.
+/// Builds a smooth-shaded mesh for one chunk. Vertex colors carry the texture blend weights
+/// for the terrain shader: r = beach sand, g = earthworks, b = river/sea bed.
 fn build_chunk_mesh(hm: &Heightmap, cx: usize, cz: usize) -> Mesh {
-    let tris = CHUNK * CHUNK * 2;
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(tris * 3);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(tris * 3);
-    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(tris * 3);
+    let side = CHUNK + 1;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(side * side);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(side * side);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(side * side);
+    let last = Heightmap::SIDE - 1;
 
-    let v = |i: usize, j: usize| {
-        let p = vertex_pos(i, j);
-        Vec3::new(p.x, hm.get(i, j), p.y)
-    };
+    for j in cz * CHUNK..=(cz + 1) * CHUNK {
+        for i in cx * CHUNK..=(cx + 1) * CHUNK {
+            let p = vertex_pos(i, j);
+            positions.push([p.x, hm.get(i, j), p.y]);
+            // Central differences over the whole map keep normals continuous across chunks.
+            let (l, r) = (hm.get(i.saturating_sub(1), j), hm.get((i + 1).min(last), j));
+            let (t, b) = (hm.get(i, j.saturating_sub(1)), hm.get(i, (j + 1).min(last)));
+            let span_x = ((i + 1).min(last) - i.saturating_sub(1)) as f32 * CELL;
+            let span_z = ((j + 1).min(last) - j.saturating_sub(1)) as f32 * CELL;
+            let n = Vec3::new((l - r) / span_x, 1.0, (t - b) / span_z).normalize();
+            normals.push(n.to_array());
+            colors.push(blend_weights(hm, i, j));
+        }
+    }
 
-    for j in cz * CHUNK..(cz + 1) * CHUNK {
-        for i in cx * CHUNK..(cx + 1) * CHUNK {
-            let (p00, p10, p01, p11) = (v(i, j), v(i + 1, j), v(i, j + 1), v(i + 1, j + 1));
-            // Two triangles split along the 00-11 diagonal, wound counter-clockwise from above.
-            for (k, tri) in [[p00, p01, p11], [p00, p11, p10]].into_iter().enumerate() {
-                let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize();
-                let color = surface_color(hm, i, j, k as u32, tri, n);
-                for p in tri {
-                    positions.push(p.to_array());
-                    normals.push(n.to_array());
-                    colors.push(color);
-                }
-            }
+    // Two triangles per cell split along the 00-11 diagonal (matches `Heightmap::height_at`),
+    // wound counter-clockwise from above.
+    let mut indices: Vec<u32> = Vec::with_capacity(CHUNK * CHUNK * 6);
+    for j in 0..CHUNK {
+        for i in 0..CHUNK {
+            let v00 = (j * side + i) as u32;
+            let v10 = v00 + 1;
+            let v01 = v00 + side as u32;
+            let v11 = v01 + 1;
+            indices.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
         }
     }
 
@@ -304,60 +312,29 @@ fn build_chunk_mesh(hm: &Heightmap, cx: usize, cz: usize) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(indices))
 }
 
-fn surface_color(hm: &Heightmap, i: usize, j: usize, k: u32, tri: [Vec3; 3], n: Vec3) -> [f32; 4] {
-    let h = (tri[0].y + tri[1].y + tri[2].y) / 3.0;
-    let slope = 1.0 - n.y; // 0 = flat
-    let jitter = hash2(i as u32 * 2 + k, j as u32) * 0.06 - 0.03;
-    // Large-scale patchiness so meadows aren't uniform.
-    let patch = hash2((i / 6) as u32, (j / 6) as u32) * 0.05;
-
+/// Texture blend weights at a vertex (see `assets/shaders/terrain.wesl`).
+fn blend_weights(hm: &Heightmap, i: usize, j: usize) -> [f32; 4] {
+    let idx = Heightmap::idx(i, j);
     // Ground reshaped by a road shows as bare earth, more so the deeper the cut or fill.
-    let corners = if k == 0 { [(i, j), (i, j + 1), (i + 1, j + 1)] } else { [(i, j), (i + 1, j + 1), (i + 1, j)] };
-    let dh = corners
-        .iter()
-        .map(|&(a, b)| {
-            let idx = Heightmap::idx(a, b);
-            (hm.height[idx] - hm.base[idx]).abs()
-        })
-        .sum::<f32>()
-        / 3.0;
-    let disturbed = smoothstep(0.6, 2.5, dh) * 0.85;
-
-    let sand = Vec3::new(0.84, 0.77, 0.55);
-    let grass = Vec3::new(0.42 + patch, 0.62 + patch * 0.6, 0.30);
-    let dark_grass = Vec3::new(0.30, 0.50, 0.25);
-    let earth = Vec3::new(0.58, 0.48, 0.36);
-    let rock = Vec3::new(0.55, 0.53, 0.50);
-    let snow = Vec3::new(0.93, 0.95, 0.97);
-    let riverbed = Vec3::new(0.55, 0.52, 0.40);
-
-    let mut c = grass.lerp(dark_grass, smoothstep(12.0, 30.0, h));
-    c = c.lerp(earth, disturbed);
-    c = c.lerp(rock, smoothstep(0.18, 0.34, slope));
-    c = c.lerp(rock, smoothstep(40.0, 55.0, h));
-    c = c.lerp(snow, smoothstep(72.0, 80.0, h) * (1.0 - smoothstep(0.35, 0.55, slope)));
-    // Beaches and river beds come from where the water starts out.
+    let earth = smoothstep(0.6, 2.5, (hm.height[idx] - hm.base[idx]).abs());
+    // Beaches and banks fade with distance to the nearest water (where water starts out).
     let wet = |a: usize, b: usize| hm.initial_water[Heightmap::idx(a, b)];
-    let under = corners.iter().map(|&(a, b)| wet(a, b)).fold(0.0f32, f32::max);
-    // Beach strength fades with distance to the nearest wet point (up to ~2.5 cells).
-    let center = (corners[0].0 as f32 + corners[1].0 as f32 + corners[2].0 as f32) / 3.0;
-    let center_j = (corners[0].1 as f32 + corners[1].1 as f32 + corners[2].1 as f32) / 3.0;
-    let mut near = 0.0f32;
+    let mut sand = 0.0f32;
     for dj in -3i32..=3 {
         for di in -3i32..=3 {
             let (a, b) = (i as i32 + di, j as i32 + dj);
             if a >= 0 && b >= 0 && (a as usize) < Heightmap::SIDE && (b as usize) < Heightmap::SIDE {
-                let dist = Vec2::new(a as f32 - center, b as f32 - center_j).length();
-                let w = smoothstep(0.05, 0.3, wet(a as usize, b as usize)) * (1.0 - smoothstep(0.8, 2.2, dist));
-                near = near.max(w);
+                let dist = Vec2::new(di as f32, dj as f32).length();
+                let w = smoothstep(0.05, 0.3, wet(a as usize, b as usize)) * (1.0 - smoothstep(1.0, 3.2, dist));
+                sand = sand.max(w);
             }
         }
     }
-    c = c.lerp(sand, near);
-    c = c.lerp(riverbed, smoothstep(0.2, 0.6, under));
-    let c = c + Vec3::splat(jitter);
-    // Vertex colors are linear; the palette above is authored in sRGB.
-    LinearRgba::from(Color::srgb(c.x, c.y, c.z)).to_f32_array()
+    // Sand gives way to earthworks where a road cuts through a beach.
+    let sand = sand * (1.0 - earth);
+    let bed = smoothstep(0.2, 0.7, wet(i, j));
+    [sand, earth, bed, 1.0]
 }

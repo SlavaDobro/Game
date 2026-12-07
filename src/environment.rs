@@ -2,7 +2,7 @@
 
 use bevy::{
     gltf::{Gltf, GltfMesh},
-    light::CascadeShadowConfigBuilder,
+    light::{Atmosphere, CascadeShadowConfigBuilder, SunDisk, atmosphere::ScatteringMedium, light_consts},
     prelude::*,
 };
 use noise::{NoiseFn, Perlin};
@@ -14,27 +14,26 @@ pub struct EnvironmentPlugin;
 
 impl Plugin for EnvironmentPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ClearColor(Color::srgb(0.62, 0.76, 0.90)))
-            .insert_resource(GlobalAmbientLight {
-                color: Color::srgb(0.80, 0.86, 1.0),
-                brightness: 900.0,
-                ..default()
-            })
+        // Ambient light comes from the sky (AtmosphereEnvironmentMapLight on the camera).
+        app.insert_resource(GlobalAmbientLight::NONE)
             .add_systems(Startup, (spawn_sun, load_vegetation))
             .add_systems(Update, (spawn_vegetation, clear_trees_under_roads));
     }
 }
 
-fn spawn_sun(mut commands: Commands) {
+fn spawn_sun(mut commands: Commands, mut media: ResMut<Assets<ScatteringMedium>>) {
+    commands.spawn((Name::new("Atmosphere"), Atmosphere::earth(media.add(ScatteringMedium::default()))));
+    // Raw sunlight: the atmosphere reddens and dims it by itself depending on sun height.
     commands.spawn((
         Name::new("Sun"),
         DirectionalLight {
-            color: Color::srgb(1.0, 0.95, 0.86),
-            illuminance: 9_000.0,
+            illuminance: light_consts::lux::RAW_SUNLIGHT,
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_xyz(300.0, 400.0, 180.0).looking_at(Vec3::ZERO, Vec3::Y),
+        SunDisk::EARTH,
+        // Mid-afternoon sun: high enough for clear colors, low enough for long soft shadows.
+        Transform::from_xyz(300.0, 330.0, 180.0).looking_at(Vec3::ZERO, Vec3::Y),
         CascadeShadowConfigBuilder {
             num_cascades: 4,
             first_cascade_far_bound: 80.0,

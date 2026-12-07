@@ -6,6 +6,7 @@ mod economy;
 mod environment;
 mod roads;
 mod terrain;
+mod terrain_material;
 mod tools;
 mod ui;
 mod water;

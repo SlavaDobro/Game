@@ -589,22 +589,55 @@ pub struct RoadAssets {
 #[derive(Component)]
 pub struct RoadMesh;
 
-fn setup_road_assets(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+fn setup_road_assets(
+    mut commands: Commands,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    use crate::terrain_material::texture;
+    // One asphalt photo (Poly Haven, CC0) for every road surface; vertex colors scale it into
+    // concrete sidewalks, curbs and worn paint (see the color constants below).
+    let arm = images.add(texture("asphalt_02", "arm", 1024, false));
     let preview = |c: Color| StandardMaterial {
         base_color: c,
         alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
     };
-    commands.insert_resource(RoadAssets {
-        material: materials.add(StandardMaterial {
+    let material = materials.add(StandardMaterial {
             base_color: Color::WHITE,
-            perceptual_roughness: 0.85,
+            base_color_texture: Some(images.add(texture("asphalt_02", "diff", 2048, true))),
+            // AO / roughness / metal maps match Bevy's channel layout.
+            metallic_roughness_texture: Some(arm.clone()),
+            occlusion_texture: Some(arm),
+            perceptual_roughness: 1.0,
+            metallic: 1.0,
             ..default()
-        }),
+        });
+    commands.insert_resource(RoadAssets {
+        material: material.clone(),
         preview_ok: materials.add(preview(Color::srgba(0.35, 0.75, 1.0, 0.55))),
         preview_bad: materials.add(preview(Color::srgba(1.0, 0.3, 0.25, 0.55))),
     });
+    // A tiny road piece hidden under the map keeps the road shaders compiled from the start.
+    // Otherwise the first road the player builds shows up black for a moment: its depth is
+    // ready before its colour pass has finished compiling.
+    let mut warm = MeshBuilder::default();
+    warm.quad(
+        Vec3::new(0.0, -200.0, 0.0),
+        Vec3::new(1.0, -200.0, 0.0),
+        Vec3::new(1.0, -200.0, 1.0),
+        Vec3::new(0.0, -200.0, 1.0),
+        ASPHALT,
+        Vec3::Y,
+    );
+    commands.spawn((
+        Name::new("Road shader warm-up"),
+        Mesh3d(meshes.add(warm.build())),
+        MeshMaterial3d(material.clone()),
+        Transform::default(),
+    ));
 }
 
 fn sync_road_meshes(
@@ -688,16 +721,19 @@ fn node_style(net: &RoadNetwork, id: NodeId) -> NodeStyle {
     }
 }
 
-const ASPHALT: [f32; 3] = [0.22, 0.23, 0.25];
-const SIDEWALK: [f32; 3] = [0.70, 0.68, 0.64];
-const CURB: [f32; 3] = [0.56, 0.55, 0.53];
-const MARKING: [f32; 3] = [0.95, 0.93, 0.85];
+// Linear multipliers of the asphalt texture (its mean albedo is about 0.1): asphalt stays as it
+// is, brighter values turn the same grain into concrete and painted lines.
+const ASPHALT: [f32; 3] = [0.85, 0.85, 0.85];
+const SIDEWALK: [f32; 3] = [3.6, 3.45, 3.25];
+const CURB: [f32; 3] = [2.8, 2.75, 2.7];
+const MARKING: [f32; 3] = [7.5, 7.3, 6.6];
 
 #[derive(Default)]
 struct MeshBuilder {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
+    uvs: Vec<[f32; 2]>,
 }
 
 impl MeshBuilder {
@@ -710,11 +746,15 @@ impl MeshBuilder {
             (b, c)
         };
         let n = n.normalize_or(Vec3::Y);
-        let col = LinearRgba::from(Color::srgb(color[0], color[1], color[2])).to_f32_array();
+        let col = [color[0], color[1], color[2], 1.0];
         for p in [a, b, c] {
             self.positions.push(p.to_array());
             self.normals.push(n.to_array());
             self.colors.push(col);
+            // World-space mapping, 7 × 7 m per repeat and turned off the world axes so the
+            // photo's cracks don't line up into a visible grid along straight roads.
+            let (sin, cos) = 0.47f32.sin_cos();
+            self.uvs.push([(p.x * cos - p.z * sin) / 7.0, (p.x * sin + p.z * cos) / 7.0]);
         }
     }
 
@@ -735,10 +775,12 @@ impl MeshBuilder {
     }
 
     fn build(self) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        mesh
     }
 }
 

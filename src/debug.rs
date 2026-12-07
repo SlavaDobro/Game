@@ -67,7 +67,9 @@ fn demo_script(
     water: Res<crate::water::WaterSim>,
 ) {
     *frame += 1;
-    let f = *frame;
+    // The first seconds go to compiling shaders (sky, terrain, SSAO, TAA): the screen is blank
+    // until then, so the script starts later.
+    let f = frame.saturating_sub(150);
     let shot = |commands: &mut Commands, name: &str| {
         let _ = std::fs::create_dir_all("screenshots");
         commands

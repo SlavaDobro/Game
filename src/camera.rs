@@ -1,6 +1,12 @@
 //! RTS-style camera: pan (WASD / arrows / edge-free), zoom (wheel), rotate (Q/E, middle mouse).
 
 use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
+    camera::Exposure,
+    core_pipeline::tonemapping::Tonemapping,
+    light::AtmosphereEnvironmentMapLight,
+    pbr::{AtmosphereSettings, ContactShadows, ScreenSpaceAmbientOcclusion},
+    post_process::bloom::Bloom,
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit},
     prelude::*,
 };
@@ -61,15 +67,25 @@ fn spawn_camera(mut commands: Commands, heightmap: Res<Heightmap>) {
     commands.spawn((
         Name::new("Main camera"),
         Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection { far: 20_000.0, ..default() }),
         RtsCamera::new(focus, 0.6, 0.85, 320.0),
         Transform::default(),
-        DistanceFog {
-            color: Color::srgb(0.72, 0.80, 0.88),
-            directional_light_color: Color::srgba(1.0, 0.92, 0.75, 0.4),
-            directional_light_exponent: 30.0,
-            falloff: FogFalloff::Linear { start: 900.0, end: 2600.0 },
+        // Physically based look: a real sky (the atmosphere also hazes distant terrain),
+        // sunlight in lux with a matching camera exposure, filmic tone mapping.
+        AtmosphereSettings::default(),
+        AtmosphereEnvironmentMapLight::default(),
+        Exposure::SUNLIGHT,
+        Tonemapping::AgX,
+        Bloom::NATURAL,
+        // Soft contact darkening in creases, under trees and along road edges.
+        ScreenSpaceAmbientOcclusion {
+            radius: 1.6,
+            ..default()
         },
-        Msaa::Sample4,
+        ContactShadows::default(),
+        // TAA replaces MSAA: it smooths edges and foliage shimmer when the camera moves.
+        Msaa::Off,
+        TemporalAntiAliasing::default(),
     ));
 }
 

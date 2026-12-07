@@ -383,7 +383,8 @@ fn write_surface(mesh: &mut Mesh, sim: &WaterSim, hm: &Heightmap) {
                 pos[j * n + i] = [p.x, surface(i, j), p.y];
             }
         }
-        let far = HALF * 4.0;
+        // The sea reaches the horizon (the camera sees up to 20 km).
+        let far = 20_000.0;
         let ring = [
             [-HALF, -HALF], [HALF, -HALF], [HALF, HALF], [-HALF, HALF],
             [-far, -far], [far, -far], [far, far], [-far, far],
