@@ -41,3 +41,9 @@
 | `models/people/man.glb`, `textures/people/man_*.png` | тело, кожа young_caucasian_male, куртка male_casualsuit05, ботинки shoes01, причёска short02, брови eyebrow001, глаза brown |
 | `models/people/woman.glb`, `textures/people/woman_*.png` | тело, кожа young_caucasian_female, блузка с юбкой female_elegantsuit01, сапоги shoes03, причёска ponytail01, брови eyebrow010, глаза bluegreen |
 | `models/people/child.glb`, `textures/people/child_*.png` | тело, кожа young_caucasian_male, футболка с джинсами male_casualsuit06, кеды shoes05, причёска short04, брови eyebrow001, глаза blue |
+
+## Машины
+
+`models/cars/*.glb`, `textures/cars/palette*.png` целиком созданы скриптом
+`tools/blender/cars_generate.py` (геометрия, палитра цветов), без сторонних ассетов. Кузова — по мотивам
+общих пропорций седанов разных лет, без марок, эмблем и надписей.

@@ -6,6 +6,7 @@ mod economy;
 mod environment;
 mod road_route;
 mod people;
+mod traffic;
 mod roads;
 mod terrain;
 mod terrain_material;
@@ -34,6 +35,7 @@ fn main() {
             economy::EconomyPlugin,
             roads::RoadsPlugin,
             people::PeoplePlugin,
+            traffic::TrafficPlugin,
             tools::ToolsPlugin,
             ui::UiPlugin,
             debug::DebugPlugin,

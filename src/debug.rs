@@ -73,6 +73,7 @@ fn demo_script(
     mut exit: MessageWriter<AppExit>,
     water: Res<crate::water::WaterSim>,
     people: Query<(&crate::people::Person, &Transform)>,
+    cars: Query<(&crate::traffic::Car, &Transform)>,
 ) {
     *frame += 1;
     // The first seconds go to compiling shaders (sky, terrain, SSAO, TAA): the screen is blank
@@ -211,7 +212,26 @@ fn demo_script(
         720 => shot(&mut commands, "18-man"),
         755 => shot(&mut commands, "19-child"),
         790 => shot(&mut commands, "20-family"),
-        795 => {
+        // Traffic: each body style close up, then a junction from above.
+        795 | 830 | 865 => {
+            let (key, yaw, pitch, dist) = match f {
+                795 => ("classic", 0.7, 0.2, 9.0),
+                830 => ("wedge", -0.8, 0.25, 9.0),
+                _ => ("modern", 2.3, 0.22, 9.0),
+            };
+            let n = cars.iter().count();
+            if let Some((car, tf)) = cars.iter().find(|(c, _)| c.key() == key) {
+                let facing = tf.rotation * Vec3::X;
+                info!("{n} cars; {key} ({}) at {:.1}", car.paint(), tf.translation);
+                cam.snap_to(tf.translation + Vec3::Y * 0.8, facing.x.atan2(facing.z) + yaw, pitch, dist);
+            }
+        }
+        800 => shot(&mut commands, "21-classic"),
+        835 => shot(&mut commands, "22-wedge"),
+        870 => shot(&mut commands, "23-modern"),
+        875 => cam.snap_to(ground(&heightmap, 66.0, -64.0), 2.0, 0.75, 70.0),
+        905 => shot(&mut commands, "24-traffic"),
+        910 => {
             exit.write(AppExit::Success);
         }
         _ => {}

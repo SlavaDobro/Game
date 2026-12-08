@@ -1,0 +1,4 @@
+# key  wheel radius (m)  length (m)  default paint; written by tools/blender/cars_generate.py
+classic 0.288 4.130 white
+wedge 0.290 4.265 silver
+modern 0.302 4.280 beige
